@@ -6,8 +6,8 @@
       diagnostics: 100.0
 
     takeoff:
-      height: 3.0 # m
-      speed: 0.8 # m/s
+      height: 1.5 # m
+      speed: 1.0 # m/s
       position_tolerance: 0.10 # m
 
     land:
