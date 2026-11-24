@@ -6,7 +6,7 @@
       diagnostics: 100.0
 
     takeoff:
-      height: 1.5 # m
+      height: 3.0 # m
       speed: 1.0 # m/s
       position_tolerance: 0.10 # m
 

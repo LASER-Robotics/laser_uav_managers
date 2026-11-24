@@ -1432,7 +1432,7 @@ TEST_F(ReferenceHorizonsTest, DebugTransformUsesMeasuredPoseWithoutChangingRefer
   msg.pose.pose.orientation.w = 1.0;
   const auto transform = Access::debug_tf(*node, msg);
   EXPECT_EQ(transform.header.frame_id, "laser_reference_test/cm_odometry_debug");
-  EXPECT_EQ(transform.child_frame_id, "laser_reference_test/fcu");
+  EXPECT_EQ(transform.child_frame_id, "laser_reference_test/fcu_debug");
   EXPECT_EQ(transform.header.stamp, msg.header.stamp);
   EXPECT_DOUBLE_EQ(transform.transform.translation.x, 20.0);
   EXPECT_DOUBLE_EQ(transform.transform.translation.y, 30.0);

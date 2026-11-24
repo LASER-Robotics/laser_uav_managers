@@ -596,7 +596,7 @@ geometry_msgs::msg::TransformStamped ControlManagerNode::odometry_debug_transfor
   geometry_msgs::msg::TransformStamped transform;
   transform.header.stamp = msg.header.stamp;
   transform.header.frame_id = prefix + "cm_odometry_debug";
-  transform.child_frame_id = prefix + "fcu";
+  transform.child_frame_id = prefix + "fcu_debug";
   transform.transform.translation.x = msg.pose.pose.position.x;
   transform.transform.translation.y = msg.pose.pose.position.y;
   transform.transform.translation.z = msg.pose.pose.position.z;

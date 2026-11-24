@@ -2,7 +2,7 @@
   ros__parameters:
     multirotor_parameters:
       # Quadrotor Mass
-      mass: 2.0 # Kg
+      mass: 2.5 # Kg
 
       # Diagonal of Inertia Matrix
       inertia: [0.03166, 0.03166, 0.0461]
