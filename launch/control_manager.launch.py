@@ -73,6 +73,7 @@ def generate_launch_description():
         ('odometry_topic', '/' + uav_name + '/estimation_manager/estimation'),
         ('reference_horizon_topic', '/' + uav_name + '/planning_manager/reference_horizon'),
         ('planning_diagnostics_topic', '/' + uav_name + '/planning_manager/diagnostics'),
+        ('motor_speed_estimation_topic', '/' + uav_name + '/hw_api/motor_speed_estimated'),
     ]:
         declared_arguments.append(
             DeclareLaunchArgument(argument_name, default_value=default_topic)
@@ -94,7 +95,7 @@ def generate_launch_description():
         remappings=[
             ('/' + uav_name + '/odometry_in', LaunchConfiguration('odometry_topic')),
             ('/' + uav_name + '/motor_speed_estimation_in',
-             '/' + uav_name + '/hw_api/motor_speed_estimated'),
+             LaunchConfiguration('motor_speed_estimation_topic')),
             ('/' + uav_name + '/imu_in', '/' + uav_name + '/hw_api/imu'),
             ('/' + uav_name + '/motor_speed_reference_out', '/' +
              uav_name + '/control_manager/motor_speed_reference'),

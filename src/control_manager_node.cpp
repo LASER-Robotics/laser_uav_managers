@@ -826,6 +826,8 @@ void ControlManagerNode::takeoff_service_callback(
     return;
   }
 
+  const bool is_retakeoff_after_land = (flight_id_ != 0 && land_done_);
+
   requested_takeoff_ = true;
   flight_id_ = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
   accepted_mission_id_ = closed_mission_id_ = 0;
@@ -840,6 +842,13 @@ void ControlManagerNode::takeoff_service_callback(
   rmse_run_active_ = false;
   estimated_rmse_.reset();
 
+  // After a completed landing (re-takeoff from ground or an elevated base),
+  // commanded_reference_.z was driven below the surface by land (-1.0 m);
+  // resynchronize to current odometry while preserving initial first-takeoff semantics.
+  if (is_retakeoff_after_land) {
+    set_hold_reference(odometry_.pose.pose);
+    commanded_reference_ = hold_reference_;
+  }
   start_vertical_reference(takeoff_height_, takeoff_speed_);
   start_mass_estimation_ = true;
 
