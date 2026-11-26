@@ -1494,15 +1494,6 @@ void ControlManagerNode::update_landing_detection(const rclcpp::Time & ros_now)
     (v_world.head<2>().norm() <= land_max_horizontal_speed_) &&
     (body_omega.norm() <= land_max_angular_speed_);
 
-  // Once vertical descent stalls against a surface and thrust begins unloading, release stale
-  // horizontal position error so NMPC stops fighting skid ground friction with pitch/roll tilt.
-  if (land_level_on_contact_ && odom_fresh && ref_penetrated && filtered_thrust_ratio_ <= 0.96) {
-    vertical_start_reference_.pose.position.x = odometry_.pose.pose.position.x;
-    vertical_start_reference_.pose.position.y = odometry_.pose.pose.position.y;
-    hold_reference_.pose.position.x = odometry_.pose.pose.position.x;
-    hold_reference_.pose.position.y = odometry_.pose.pose.position.y;
-  }
-
   bool criteria_met = odom_fresh && thrust_unloaded && ref_penetrated && kinematics_at_rest;
 
   if (land_rangefinder_.enabled) {
@@ -1524,6 +1515,16 @@ void ControlManagerNode::update_landing_detection(const rclcpp::Time & ros_now)
   if (!criteria_met) {
     land_confirm_active_ = false;
     return;
+  }
+
+  // Only once all touchdown criteria hold (unloaded thrust, stalled kinematics, penetrated ref,
+  // and rangefinder gate when healthy), release residual horizontal position error so NMPC stops
+  // fighting skid ground friction with pitch/roll tilt during the confirmation window.
+  if (land_level_on_contact_) {
+    vertical_start_reference_.pose.position.x = odometry_.pose.pose.position.x;
+    vertical_start_reference_.pose.position.y = odometry_.pose.pose.position.y;
+    hold_reference_.pose.position.x = odometry_.pose.pose.position.x;
+    hold_reference_.pose.position.y = odometry_.pose.pose.position.y;
   }
 
   if (!land_confirm_active_) {
