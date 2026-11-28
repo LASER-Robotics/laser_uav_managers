@@ -9,6 +9,7 @@
       height: 1.5 # m
       speed: 1.0 # m/s
       position_tolerance: 0.10 # m
+      mass_estimation_enabled: true # Calibrate mass on takeoff completion
 
     land:
       speed: 0.3                        # [m/s] Vertical descent speed

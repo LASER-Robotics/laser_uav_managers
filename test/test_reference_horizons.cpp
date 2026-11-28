@@ -1817,6 +1817,27 @@ TEST_F(ReferenceHorizonsTest, ConfiguredTakeoffPositionToleranceGatesTakeoffComp
   EXPECT_TRUE(Access::takeoff_done(*node));
 }
 
+TEST_F(ReferenceHorizonsTest, TakeoffMassEstimationFlagCanBeDisabled)
+{
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("takeoff.position_tolerance", 0.35)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("takeoff.mass_estimation_enabled", false)).successful);
+  Access::initialize(*node);
+  Access::configure_control(*node);
+  const double configured_mass = Access::est_mass(*node);
+  ASSERT_GT(configured_mass, 0.0);
+
+  ASSERT_TRUE(Access::request(*node));
+  Access::control_tick(*node, 100);
+  // Reach takeoff height with a deliberate thrust-vs-mass discrepancy (z slightly below 1.5 m).
+  Access::odometry(*node, 1.0, 1.25, 1.2);
+  Access::control_tick(*node, 110);
+  // Completes immediately without waiting 3s for estimate_mass() and preserves configured mass.
+  EXPECT_TRUE(Access::takeoff_done(*node));
+  EXPECT_DOUBLE_EQ(Access::est_mass(*node), configured_mass);
+}
+
 TEST_F(ReferenceHorizonsTest, LandingIgnoresMidAirThrustOscillationAndDescentTransient)
 {
   Access::simulation(*node);

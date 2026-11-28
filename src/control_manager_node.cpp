@@ -50,6 +50,7 @@ void ControlManagerNode::declare_parameters_once()
   declare_parameter("takeoff.height", rclcpp::ParameterValue(0.0));
   declare_parameter("takeoff.speed", rclcpp::ParameterValue(0.0));
   declare_parameter("takeoff.position_tolerance", rclcpp::ParameterValue(0.10));
+  declare_parameter("takeoff.mass_estimation_enabled", rclcpp::ParameterValue(true));
 
   declare_parameter("land.speed", rclcpp::ParameterValue(0.3));
   declare_parameter("land.target_z", rclcpp::ParameterValue(-1.0));
@@ -286,6 +287,7 @@ void ControlManagerNode::get_parameters()
   get_parameter("takeoff.height", takeoff_height_);
   get_parameter("takeoff.speed", takeoff_speed_);
   get_parameter("takeoff.position_tolerance", takeoff_position_tolerance_);
+  get_parameter("takeoff.mass_estimation_enabled", takeoff_mass_estimation_enabled_);
 
   get_parameter("land.speed", land_speed_);
   get_parameter("land.target_z", land_target_z_);
@@ -1674,20 +1676,29 @@ void ControlManagerNode::external_loop_timer_callback()
     pub_attitude_rates_and_thrust_reference_->publish(msg);
   }
 
-  // Takeoff completion + original mass-estimation concept.
+  // Takeoff completion + optional mass-estimation concept.
   if (requested_takeoff_ && !emergency_hover_) {
     const double z_error = std::abs(odometry_.pose.pose.position.z - takeoff_height_);
     if (
       (ros_now - vertical_start_time_).seconds() >= vertical_duration_ &&
       z_error < takeoff_position_tolerance_) {
-      if (estimate_mass()) {
+      const bool mass_ready = !takeoff_mass_estimation_enabled_ || estimate_mass();
+      if (mass_ready) {
         requested_takeoff_ = false;
         takeoff_done_ = true;
         land_done_ = false;
         diagnostics_.is_fly = true;
         diagnostics_.have_goal = false;
-        RCLCPP_INFO(
-          get_logger(), "Takeoff done; waiting for/accepting external planner trajectories.");
+        if (!takeoff_mass_estimation_enabled_) {
+          RCLCPP_INFO(
+            get_logger(),
+            "Takeoff done (mass estimation disabled; keeping configured mass %.3f kg); "
+            "waiting for/accepting external planner trajectories.",
+            estimated_mass_);
+        } else {
+          RCLCPP_INFO(
+            get_logger(), "Takeoff done; waiting for/accepting external planner trajectories.");
+        }
       }
     }
   }
