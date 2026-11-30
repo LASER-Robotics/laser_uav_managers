@@ -215,8 +215,12 @@ bool PlanningManagerNode::sample_super_trajectory(
   {
     return false;
   }
-  terminal = now >= super_end_time();
   const auto & traj = super_trajectory_;
+  const double trajectory_end = super_end_time();
+  const double position_duration = duration(traj.time_pos);
+  const bool has_yaw_trajectory = (traj.type & Polynomial::YAW_TRAJ) != 0;
+  const double yaw_duration = has_yaw_trajectory ? duration(traj.time_yaw) : 0.0;
+  terminal = now >= trajectory_end;
   horizon.clear();
   horizon.reserve(static_cast<std::size_t>(count));
   for (int i = 0; i < count; ++i) {
@@ -230,23 +234,23 @@ bool PlanningManagerNode::sample_super_trajectory(
     ref.pose.position.x = x.first;
     ref.pose.position.y = y.first;
     ref.pose.position.z = z.first;
-    if (t >= 0 && t < duration(traj.time_pos)) {
+    if (t >= 0 && t < position_duration) {
       ref.twist.linear.x = x.second;
       ref.twist.linear.y = y.second;
       ref.twist.linear.z = z.second;
     }
     double yaw = fallback_yaw;
-    if ((traj.type & Polynomial::YAW_TRAJ) != 0) {
+    if (has_yaw_trajectory) {
       const double ty = time - traj.start_wt_yaw;
       const auto py = piece_at(traj.time_yaw, ty);
       const auto result = evaluate(traj.coef_yaw, traj.order_yaw, py.first, py.second);
       yaw = result.first;
-      if (ty >= 0 && ty < duration(traj.time_yaw)) {
+      if (ty >= 0 && ty < yaw_duration) {
         ref.twist.angular.z = result.second;
       }
     } else if ((traj.type & Polynomial::YAW_COMMAND) != 0) {
       yaw = traj.yaw;
-      ref.twist.angular.z = time >= super_end_time() ? 0.0 : traj.yaw_rate;
+      ref.twist.angular.z = time >= trajectory_end ? 0.0 : traj.yaw_rate;
     }
     ref.pose.orientation = yaw_quaternion(yaw);
     ref.use_position = ref.use_orientation = true;
@@ -972,7 +976,6 @@ void PlanningManagerNode::poll_generation()
     plan_mission_id_ = mission_.id;
     plan_flight_id_ = mission_.flight_id;
     plan_final_ = !mission_.stop || mission_.index + 1 == mission_.goals.size();
-    plan_start_ = plan_->start;
     mission_state_ = Status::TRACKING;
     RCLCPP_INFO(
       get_logger(),
@@ -1074,14 +1077,14 @@ void PlanningManagerNode::timer_callback()
   output.mission_id = plan_mission_id_;
   bool segment_terminal = false;
   if (planner_ != "super" && plan_) {
-    const double elapsed = (now - plan_start_).seconds();
+    const double elapsed = (now - plan_->start).seconds();
     const auto & times = plan_->times;
     const auto & states = plan_->states;
     if (elapsed < 0.0) {
       abort_mission("ROS clock moved backwards");
       return;
     }
-    output.start_time = plan_start_;
+    output.start_time = plan_->start;
     if (!plan_->position.empty()) {
       const double step = plan_->sampling_step;
       const double origin = elapsed >= times.back() ? elapsed :
@@ -1129,7 +1132,8 @@ void PlanningManagerNode::timer_callback()
     output.terminal = segment_terminal && plan_final_;
   } else if (planner_ == "super" && plan_mission_id_ != 0) {
     if (have_super_trajectory_) {
-      if (now.seconds() < super_end_time() &&
+      const double trajectory_end = super_end_time();
+      if (now.seconds() < trajectory_end &&
         (timeout_clock_->now() - super_last_rx_).seconds() > super_timeout_)
       {
         abort_mission("SUPER heartbeat timeout");
@@ -1137,8 +1141,8 @@ void PlanningManagerNode::timer_callback()
       }
       double origin = std::floor(
         (now.seconds() - control_->horizon_dt) / super_sampling_step_) * super_sampling_step_;
-      if (now.seconds() >= super_end_time()) {
-        origin = std::max(origin, super_end_time());
+      if (now.seconds() >= trajectory_end) {
+        origin = std::max(origin, trajectory_end);
       }
       output.start_time = rclcpp::Time(static_cast<int64_t>(origin * 1e9), RCL_ROS_TIME);
       const double sample_count =

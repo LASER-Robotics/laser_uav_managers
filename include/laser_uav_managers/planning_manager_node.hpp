@@ -119,7 +119,6 @@ private:
   std::optional<nav_msgs::msg::Odometry> odometry_;
   rclcpp::Time control_rx_{0, 0, RCL_STEADY_TIME};
   rclcpp::Time odometry_rx_{0, 0, RCL_STEADY_TIME};
-  rclcpp::Time plan_start_{0, 0, RCL_ROS_TIME};
 
   pmm_planner::multirotor_t physical_;
   pmm_planner::pmm_t pmm_parameters_;

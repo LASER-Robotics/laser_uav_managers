@@ -387,7 +387,7 @@ struct PlanningManagerNodeTestAccess
   static void cancel(PlanningManagerNode & node) {node.abort_mission("test cancellation");}
   static double end_time(const PlanningManagerNode & node)
   {
-    return node.plan_start_.seconds() + node.plan_->times.back();
+    return node.plan_->start.seconds() + node.plan_->times.back();
   }
   static std::size_t waypoint(const PlanningManagerNode & node) {return node.mission_.index;}
   static void finish_dwell(PlanningManagerNode & node)
