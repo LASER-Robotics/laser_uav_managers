@@ -9,11 +9,33 @@
       height: 1.5 # m
       speed: 1.0 # m/s
       position_tolerance: 0.10 # m
+      mass_estimation_enabled: true # Calibrate mass on takeoff completion
 
     land:
-      increment_rampdown: 0.15 # [0, 1]
-      threshold_detect: 0.70 # [0, 1]
-      speed: 0.3 # m/s
+      speed: 0.3                        # [m/s] Vertical descent speed
+      target_z: -1.0                    # [m] Target Z reference well below landing surface
+      threshold_detect: 0.75            # [0, 1] Filtered supported-mass ratio (T_cmd / (m * g))
+      thrust_filter_tau: 0.10           # [s] First-order LPF time constant for thrust ratio
+      confirm_duration: 0.25            # [s] Continuous time all touchdown checks must hold
+      min_reference_penetration: 0.08   # [m] Minimum (z_odom - z_ref) compression before confirm
+      max_vertical_speed: 0.22          # [m/s] Max |v_z| in world frame during confirmation
+      max_horizontal_speed: 0.25        # [m/s] Max ||v_xy|| in world frame during confirmation
+      max_angular_speed: 0.35           # [rad/s] Max body angular rate norm during confirmation
+      max_altitude_excursion: 0.06      # [m] Max (z_max - z_min) span across confirm window
+      odom_timeout: 0.25                # [s] Max odometry age allowed to advance landing confirm
+      increment_rampdown: 0.015         # [0, 1] Per-tick throttle step (~0.3 s ramp at 100 Hz)
+      level_on_contact: true            # Re-center lateral X/Y ref on contact to avoid pitch/roll tipping
+      reversible_rampdown: true         # Enable closed-loop abort back to NMPC if UAV drops/tilts
+      abort_min_throttle: 0.18          # [0, 1] Minimum throttle above which rampdown can abort
+      abort_drop_distance: 0.06         # [m] Max downward dz from latched touchdown before abort
+      abort_vertical_speed: 0.25        # [m/s] Max downward world speed (-v_z) with >2cm drop before abort
+      abort_angular_speed: 0.45         # [rad/s] Max angular rate norm during rampdown before abort
+      rangefinder:
+        enabled: false                  # Optional downward sensor_msgs/Range gate (/hw_api/garmin)
+        max_ground_distance: 0.25       # [m] Max measured ground distance to allow touchdown
+        abort_hysteresis: 0.05          # [m] Extra margin above max_ground_distance to abort ramp
+        timeout: 0.50                   # [s] Max rangefinder message age
+        fallback_if_unhealthy: true     # Fall back to Layer 3 if sensor times out or saturates
 
     reference:
       timeout: 0.50 # seconds since the last native trajectory window

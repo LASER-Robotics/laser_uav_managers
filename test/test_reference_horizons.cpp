@@ -47,6 +47,45 @@ struct ControlManagerNodeTestAccess
     msg.pose.pose.orientation = node.heading_to_quaternion(yaw);
     node.odometry_callback(msg);
   }
+  static void odometry_stamped(
+    ControlManagerNode & node, double stamp_sec, double x, double y, double z, double vz_body,
+    double yaw = 0.7, double vx_body = 0.0, double vy_body = 0.0, double wx = 0.0, double wy = 0.0,
+    double wz = 0.0)
+  {
+    nav_msgs::msg::Odometry msg;
+    msg.header.frame_id = "map";
+    msg.header.stamp = rclcpp::Time(static_cast<int64_t>(stamp_sec * 1e9), RCL_ROS_TIME);
+    msg.pose.pose.position.x = x;
+    msg.pose.pose.position.y = y;
+    msg.pose.pose.position.z = z;
+    msg.pose.pose.orientation = node.heading_to_quaternion(yaw);
+    msg.twist.twist.linear.x = vx_body;
+    msg.twist.twist.linear.y = vy_body;
+    msg.twist.twist.linear.z = vz_body;
+    msg.twist.twist.angular.x = wx;
+    msg.twist.twist.angular.y = wy;
+    msg.twist.twist.angular.z = wz;
+    node.odometry_callback(msg);
+  }
+  static void imu(ControlManagerNode & node, double wx, double wy, double wz)
+  {
+    sensor_msgs::msg::Imu msg;
+    msg.header.stamp = node.get_clock()->now();
+    msg.angular_velocity.x = wx;
+    msg.angular_velocity.y = wy;
+    msg.angular_velocity.z = wz;
+    node.imu_callback(msg);
+  }
+  static void rangefinder(
+    ControlManagerNode & node, float range_m, float min_range = 0.05f, float max_range = 40.0f)
+  {
+    sensor_msgs::msg::Range msg;
+    msg.header.stamp = node.get_clock()->now();
+    msg.range = range_m;
+    msg.min_range = min_range;
+    msg.max_range = max_range;
+    node.rangefinder_callback(msg);
+  }
   static bool request(ControlManagerNode & node, bool land = false)
   {
     auto response = std::make_shared<std_srvs::srv::Trigger::Response>();
@@ -122,8 +161,49 @@ struct ControlManagerNodeTestAccess
     set_time(node, seconds);
     node.external_loop_timer_callback();
   }
+  static void control_step(ControlManagerNode & node, double time_sec)
+  {
+    set_time(node, time_sec);
+    node.external_loop_timer_callback();
+    if (!node.angular_rates_and_thrust_mode_) {
+      node.internal_loop_timer_callback();
+    }
+  }
   static Horizon horizon(const ControlManagerNode & node) {return node.current_horizon_path_;}
   static bool takeoff_done(const ControlManagerNode & node) {return node.takeoff_done_;}
+  static bool requested_land(const ControlManagerNode & node) {return node.requested_land_;}
+  static bool land_rampdown(const ControlManagerNode & node) {return node.land_rampdown_;}
+  static bool land_done(const ControlManagerNode & node) {return node.land_done_;}
+  static bool is_fly(const ControlManagerNode & node) {return node.diagnostics_.is_fly;}
+  static bool have_goal(const ControlManagerNode & node) {return node.diagnostics_.have_goal;}
+  static bool lock_control_inputs(const ControlManagerNode & node)
+  {
+    return node.lock_control_inputs_;
+  }
+  static double rampdown_throttle(const ControlManagerNode & node)
+  {
+    return node.diagnostics_.current_control_rampdown;
+  }
+  static double filtered_thrust_ratio(const ControlManagerNode & node)
+  {
+    return node.filtered_thrust_ratio_;
+  }
+  static double commanded_z(const ControlManagerNode & node)
+  {
+    return node.commanded_reference_.pose.position.z;
+  }
+  static double thrust_sum(const ControlManagerNode & node)
+  {
+    return node.nmpc_solution_.second.sum();
+  }
+  static double detect_mass(const ControlManagerNode & node)
+  {
+    return node.estimated_mass_for_detect_landing_;
+  }
+  static double est_mass(const ControlManagerNode & node)
+  {
+    return node.estimated_mass_;
+  }
   static Eigen::Vector3d rates(const ControlManagerNode & node) {return node.nmpc_solution_.first;}
   static void benchmark(ControlManagerNode & node, const std::string & path)
   {
@@ -1775,5 +1855,306 @@ TEST_F(ReferenceHorizonsTest, ConfiguredTakeoffPositionToleranceGatesTakeoffComp
   EXPECT_FALSE(Access::takeoff_done(*node));
   Access::control_tick(*node, 114);
   EXPECT_TRUE(Access::takeoff_done(*node));
+}
+
+TEST_F(ReferenceHorizonsTest, TakeoffMassEstimationFlagCanBeDisabled)
+{
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("takeoff.position_tolerance", 0.35)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("takeoff.mass_estimation_enabled", false)).successful);
+  Access::initialize(*node);
+  Access::configure_control(*node);
+  const double configured_mass = Access::est_mass(*node);
+  ASSERT_GT(configured_mass, 0.0);
+
+  ASSERT_TRUE(Access::request(*node));
+  Access::control_tick(*node, 100);
+  // Reach takeoff height with a deliberate thrust-vs-mass discrepancy (z slightly below 1.5 m).
+  Access::odometry(*node, 1.0, 1.25, 1.2);
+  Access::control_tick(*node, 110);
+  // Completes immediately without waiting 3s for estimate_mass() and preserves configured mass.
+  EXPECT_TRUE(Access::takeoff_done(*node));
+  EXPECT_DOUBLE_EQ(Access::est_mass(*node), configured_mass);
+}
+
+TEST_F(ReferenceHorizonsTest, LandingIgnoresMidAirThrustOscillationAndDescentTransient)
+{
+  Access::simulation(*node);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.confirm_duration", 0.30)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.min_reference_penetration", 0.08)).successful);
+  Access::initialize(*node);
+  Access::configure_control(*node);
+
+  Access::odometry_stamped(*node, 120.0, 1.0, -2.0, 0.2, 0.0);
+  ASSERT_TRUE(Access::request(*node));
+  Access::control_step(*node, 120.02);
+  Access::odometry_stamped(*node, 124.0, 1.0, -2.0, 1.5, 0.0);
+  Access::control_step(*node, 124.02);
+  Access::flying(*node);
+
+  ASSERT_TRUE(Access::request(*node, true));
+  double t = 124.04;
+  // Simulate mid-air oscillation where odometry stays ~0.20m above descending reference for 0.14s
+  // while descending horizontally/vertically, then resumes normal descent.
+  for (int i = 0; i < 7; ++i) {
+    t += 0.02;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 2.0 - 0.005 * i, -0.25);
+    Access::control_step(*node, t);
+    EXPECT_TRUE(Access::requested_land(*node));
+    EXPECT_FALSE(Access::land_rampdown(*node));
+    EXPECT_FALSE(Access::land_done(*node));
+    EXPECT_TRUE(Access::is_fly(*node));
+    EXPECT_FALSE(Access::lock_control_inputs(*node));
+  }
+}
+
+TEST_F(ReferenceHorizonsTest, LandingOnElevatedPlatformConfirmsWithoutRangefinder)
+{
+  Access::simulation(*node);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.confirm_duration", 0.20)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.min_reference_penetration", 0.08)).successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.speed", 0.5)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.increment_rampdown", 0.10)).successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.rangefinder.enabled", false)).successful);
+  Access::initialize(*node);
+  Access::configure_control(*node);
+
+  Access::odometry_stamped(*node, 120.0, 1.0, -2.0, 0.2, 0.0);
+  ASSERT_TRUE(Access::request(*node));
+  Access::control_step(*node, 120.02);
+  Access::odometry_stamped(*node, 124.0, 1.0, -2.0, 2.0, 0.0);
+  Access::control_step(*node, 124.02);
+  Access::flying(*node);
+
+  ASSERT_TRUE(Access::request(*node, true));
+  double t = 124.04;
+  // Let vertical reference ramp sink well past the 1.52 m elevated base while UAV rests at 1.52 m.
+  for (int i = 0; i < 100 && !Access::land_rampdown(*node); ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+    Access::control_step(*node, t);
+  }
+  ASSERT_TRUE(Access::land_rampdown(*node))
+    << "ratio_lpf=" << Access::filtered_thrust_ratio(*node)
+    << " nmpc_sum=" << Access::thrust_sum(*node)
+    << " detect_mass=" << Access::detect_mass(*node)
+    << " est_mass=" << Access::est_mass(*node)
+    << " cmd_z=" << Access::commanded_z(*node);
+  EXPECT_FALSE(Access::land_done(*node));
+  EXPECT_TRUE(Access::is_fly(*node));
+
+  // Step reversible rampdown all the way down to zero without dropping.
+  for (int i = 0; i < 20 && Access::land_rampdown(*node); ++i) {
+    t += 0.02;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+    Access::control_step(*node, t);
+  }
+  EXPECT_FALSE(Access::land_rampdown(*node));
+  EXPECT_TRUE(Access::land_done(*node));
+  EXPECT_FALSE(Access::is_fly(*node));
+  EXPECT_FALSE(Access::have_goal(*node));
+  EXPECT_TRUE(Access::lock_control_inputs(*node));
+  EXPECT_DOUBLE_EQ(Access::rampdown_throttle(*node), 0.0);
+}
+
+TEST_F(ReferenceHorizonsTest, LandingBlocksTouchdownWhenOdometryFreezes)
+{
+  Access::simulation(*node);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.confirm_duration", 0.20)).successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.odom_timeout", 0.20)).successful);
+  Access::initialize(*node);
+  Access::configure_control(*node);
+
+  Access::odometry_stamped(*node, 120.0, 1.0, -2.0, 0.2, 0.0);
+  ASSERT_TRUE(Access::request(*node));
+  Access::control_step(*node, 120.02);
+  Access::odometry_stamped(*node, 124.0, 1.0, -2.0, 2.0, 0.0);
+  Access::control_step(*node, 124.02);
+  Access::flying(*node);
+
+  ASSERT_TRUE(Access::request(*node, true));
+  double t = 124.04;
+  // Advance ROS time and keep republishing the exact same frozen odometry timestamp!
+  for (int i = 0; i < 40; ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, 124.0, 1.0, -2.0, 1.52, 0.0);
+    Access::control_step(*node, t);
+  }
+  EXPECT_FALSE(Access::land_rampdown(*node));
+  EXPECT_FALSE(Access::land_done(*node));
+  EXPECT_TRUE(Access::requested_land(*node));
+  EXPECT_TRUE(Access::is_fly(*node));
+}
+
+TEST_F(ReferenceHorizonsTest, ReversibleRampdownAbortsAndRecoversNmpcOnDropOrTilt)
+{
+  Access::simulation(*node);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("nmpc_controller.nmpc_mode", "angular_rates_and_thrust"))
+      .successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.confirm_duration", 0.15)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.min_reference_penetration", 0.05)).successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.speed", 0.5)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.increment_rampdown", 0.05)).successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.abort_drop_distance", 0.05)).successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.abort_angular_speed", 0.35)).successful);
+  Access::initialize(*node);
+  Access::configure_control(*node);
+
+  Access::odometry_stamped(*node, 120.0, 1.0, -2.0, 0.2, 0.0);
+  ASSERT_TRUE(Access::request(*node));
+  Access::control_step(*node, 120.02);
+  Access::odometry_stamped(*node, 124.0, 1.0, -2.0, 2.0, 0.0);
+  Access::control_step(*node, 124.02);
+  Access::flying(*node);
+
+  ASSERT_TRUE(Access::request(*node, true));
+  double t = 124.04;
+  for (int i = 0; i < 100 && !Access::land_rampdown(*node); ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+    Access::control_step(*node, t);
+  }
+  ASSERT_TRUE(Access::land_rampdown(*node))
+    << "ratio_lpf=" << Access::filtered_thrust_ratio(*node)
+    << " nmpc_sum=" << Access::thrust_sum(*node)
+    << " detect_mass=" << Access::detect_mass(*node)
+    << " est_mass=" << Access::est_mass(*node)
+    << " cmd_z=" << Access::commanded_z(*node);
+
+  // Case A: UAV drops > 0.05 m while rampdown throttle is still above abort_min_throttle.
+  t += 0.02;
+  set_time(*node, t);
+  Access::odometry_stamped(*node, t, 1.0, -2.0, 1.44, -0.05);
+  Access::control_step(*node, t);
+  EXPECT_FALSE(Access::land_rampdown(*node));
+  EXPECT_TRUE(Access::requested_land(*node));
+  EXPECT_FALSE(Access::land_done(*node));
+  EXPECT_TRUE(Access::is_fly(*node));
+  EXPECT_FALSE(std::isfinite(Access::rampdown_throttle(*node)));
+  EXPECT_NEAR(Access::commanded_z(*node), 1.44, 0.05);
+
+  // Re-confirm on solid ground at z = 1.00 m, enter rampdown, then spike angular rate -> abort!
+  for (int i = 0; i < 120 && !Access::land_rampdown(*node); ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.00, 0.0);
+    Access::control_step(*node, t);
+  }
+  ASSERT_TRUE(Access::land_rampdown(*node))
+    << "ratio_lpf=" << Access::filtered_thrust_ratio(*node)
+    << " nmpc_sum=" << Access::thrust_sum(*node)
+    << " detect_mass=" << Access::detect_mass(*node)
+    << " est_mass=" << Access::est_mass(*node)
+    << " cmd_z=" << Access::commanded_z(*node);
+
+  t += 0.02;
+  set_time(*node, t);
+  Access::odometry_stamped(*node, t, 1.0, -2.0, 1.00, 0.0, 0.7, 0.0, 0.0, 0.60, 0.0, 0.0);
+  Access::control_step(*node, t);
+  EXPECT_FALSE(Access::land_rampdown(*node));
+  EXPECT_TRUE(Access::requested_land(*node));
+  EXPECT_TRUE(Access::is_fly(*node));
+}
+
+TEST_F(ReferenceHorizonsTest, OptionalRangefinderGatesTouchdownSupportsFallbackAndAbortsRampdown)
+{
+  Access::simulation(*node);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.confirm_duration", 0.15)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.min_reference_penetration", 0.05)).successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.speed", 0.5)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.increment_rampdown", 0.05)).successful);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("land.rangefinder.enabled", true)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.rangefinder.max_ground_distance", 0.25))
+      .successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.rangefinder.abort_hysteresis", 0.05)).successful);
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.rangefinder.fallback_if_unhealthy", false))
+      .successful);
+  Access::initialize(*node);
+  Access::configure_control(*node);
+
+  Access::odometry_stamped(*node, 120.0, 1.0, -2.0, 0.2, 0.0);
+  ASSERT_TRUE(Access::request(*node));
+  Access::control_step(*node, 120.02);
+  Access::odometry_stamped(*node, 124.0, 1.0, -2.0, 2.0, 0.0);
+  Access::control_step(*node, 124.02);
+  Access::flying(*node);
+
+  ASSERT_TRUE(Access::request(*node, true));
+  double t = 124.04;
+  // Layer 3 criteria satisfied (z held at 1.52 m, ref well below), but rangefinder reads 1.20 m:
+  // must stay blocked.
+  for (int i = 0; i < 40; ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+    Access::rangefinder(*node, 1.20f);
+    Access::control_step(*node, t);
+    EXPECT_FALSE(Access::land_rampdown(*node));
+  }
+
+  // Rangefinder drops within ground distance (0.14 m <= 0.25 m): now confirms and enters rampdown.
+  for (int i = 0; i < 40 && !Access::land_rampdown(*node); ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+    Access::rangefinder(*node, 0.14f);
+    Access::control_step(*node, t);
+  }
+  ASSERT_TRUE(Access::land_rampdown(*node))
+    << "ratio_lpf=" << Access::filtered_thrust_ratio(*node)
+    << " nmpc_sum=" << Access::thrust_sum(*node)
+    << " detect_mass=" << Access::detect_mass(*node)
+    << " est_mass=" << Access::est_mass(*node)
+    << " cmd_z=" << Access::commanded_z(*node);
+
+  // Sudden jump in rangefinder height above max_ground_distance + hysteresis -> abort rampdown.
+  t += 0.02;
+  set_time(*node, t);
+  Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+  Access::rangefinder(*node, 0.45f);
+  Access::control_step(*node, t);
+  EXPECT_FALSE(Access::land_rampdown(*node));
+  EXPECT_TRUE(Access::requested_land(*node));
+
+  // Unhealthy (NaN) rangefinder blocks when fallback_if_unhealthy==false, then falls back cleanly
+  // when fallback_if_unhealthy==true.
+  for (int i = 0; i < 15; ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+    Access::rangefinder(*node, std::numeric_limits<float>::quiet_NaN());
+    Access::control_step(*node, t);
+    EXPECT_FALSE(Access::land_rampdown(*node));
+  }
+
+  ASSERT_TRUE(
+    node->set_parameter(rclcpp::Parameter("land.rangefinder.fallback_if_unhealthy", true))
+      .successful);
+  Access::initialize(*node);
+  for (int i = 0; i < 80 && !Access::land_rampdown(*node); ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+    Access::rangefinder(*node, std::numeric_limits<float>::quiet_NaN());
+    Access::control_step(*node, t);
+  }
+  EXPECT_TRUE(Access::land_rampdown(*node));
 }
 }  // namespace laser_uav_managers

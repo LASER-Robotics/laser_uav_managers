@@ -50,10 +50,31 @@ void ControlManagerNode::declare_parameters_once()
   declare_parameter("takeoff.height", rclcpp::ParameterValue(0.0));
   declare_parameter("takeoff.speed", rclcpp::ParameterValue(0.0));
   declare_parameter("takeoff.position_tolerance", rclcpp::ParameterValue(0.10));
+  declare_parameter("takeoff.mass_estimation_enabled", rclcpp::ParameterValue(true));
 
-  declare_parameter("land.speed", rclcpp::ParameterValue(0.2));
-  declare_parameter("land.threshold_detect", rclcpp::ParameterValue(0.8));
-  declare_parameter("land.increment_rampdown", rclcpp::ParameterValue(0.05));
+  declare_parameter("land.speed", rclcpp::ParameterValue(0.3));
+  declare_parameter("land.target_z", rclcpp::ParameterValue(-1.0));
+  declare_parameter("land.threshold_detect", rclcpp::ParameterValue(0.75));
+  declare_parameter("land.thrust_filter_tau", rclcpp::ParameterValue(0.10));
+  declare_parameter("land.confirm_duration", rclcpp::ParameterValue(0.25));
+  declare_parameter("land.min_reference_penetration", rclcpp::ParameterValue(0.08));
+  declare_parameter("land.max_vertical_speed", rclcpp::ParameterValue(0.22));
+  declare_parameter("land.max_horizontal_speed", rclcpp::ParameterValue(0.25));
+  declare_parameter("land.max_angular_speed", rclcpp::ParameterValue(0.35));
+  declare_parameter("land.max_altitude_excursion", rclcpp::ParameterValue(0.06));
+  declare_parameter("land.odom_timeout", rclcpp::ParameterValue(0.25));
+  declare_parameter("land.increment_rampdown", rclcpp::ParameterValue(0.015));
+  declare_parameter("land.level_on_contact", rclcpp::ParameterValue(true));
+  declare_parameter("land.reversible_rampdown", rclcpp::ParameterValue(true));
+  declare_parameter("land.abort_min_throttle", rclcpp::ParameterValue(0.18));
+  declare_parameter("land.abort_drop_distance", rclcpp::ParameterValue(0.06));
+  declare_parameter("land.abort_vertical_speed", rclcpp::ParameterValue(0.25));
+  declare_parameter("land.abort_angular_speed", rclcpp::ParameterValue(0.45));
+  declare_parameter("land.rangefinder.enabled", rclcpp::ParameterValue(false));
+  declare_parameter("land.rangefinder.max_ground_distance", rclcpp::ParameterValue(0.25));
+  declare_parameter("land.rangefinder.abort_hysteresis", rclcpp::ParameterValue(0.05));
+  declare_parameter("land.rangefinder.timeout", rclcpp::ParameterValue(0.50));
+  declare_parameter("land.rangefinder.fallback_if_unhealthy", rclcpp::ParameterValue(true));
 
   declare_parameter(
     "filter_params.butterworth.gyro_a", rclcpp::ParameterValue(std::vector<double>(3, 0.0)));
@@ -132,9 +153,7 @@ CallbackReturn ControlManagerNode::on_configure(const rclcpp_lifecycle::State &)
   have_nmpc_solution_ = false;
   requested_takeoff_ = false;
   takeoff_done_ = false;
-  requested_land_ = false;
-  land_done_ = true;
-  land_rampdown_ = false;
+  reset_landing_state();
   emergency_hover_ = false;
   diagnostics_.is_fly = false;
   diagnostics_.have_goal = false;
@@ -174,6 +193,9 @@ CallbackReturn ControlManagerNode::on_deactivate(const rclcpp_lifecycle::State &
   lock_control_inputs_ = true;
   takeoff_done_ = false;
   have_external_reference_ = false;
+  reset_landing_state();
+  diagnostics_.is_fly = false;
+  diagnostics_.have_goal = false;
   publish_control_state();
   pub_control_state_->on_deactivate();
 
@@ -205,6 +227,7 @@ CallbackReturn ControlManagerNode::on_cleanup(const rclcpp_lifecycle::State &)
   sub_odometry_.reset();
   sub_imu_.reset();
   sub_motor_speed_.reset();
+  sub_rangefinder_.reset();
   sub_api_diagnostics_.reset();
   sub_reference_horizon_.reset();
   sub_planning_diagnostics_.reset();
@@ -220,6 +243,11 @@ CallbackReturn ControlManagerNode::on_cleanup(const rclcpp_lifecycle::State &)
   have_external_reference_ = false;
   flight_id_ = accepted_mission_id_ = closed_mission_id_ = 0;
   received_first_odometry_msg_ = false;
+  odom_advancing_count_ = 0;
+  last_odometry_msg_stamp_ = -1;
+  has_imu_msg_ = false;
+  has_rangefinder_msg_ = false;
+  reset_landing_state();
   rmse_run_active_ = false;
   estimated_rmse_.reset();
 
@@ -239,6 +267,18 @@ void ControlManagerNode::get_parameters()
   rclcpp::Parameter aux;
   timeout_clock_ = get_parameter("use_sim_time").as_bool() ?
     get_clock() : std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);
+  if (last_odom_advancing_rx_.get_clock_type() != timeout_clock_->get_clock_type()) {
+    last_odom_advancing_rx_ = rclcpp::Time(0, 0, timeout_clock_->get_clock_type());
+    odom_advancing_count_ = 0;
+  }
+  if (last_imu_rx_.get_clock_type() != timeout_clock_->get_clock_type()) {
+    last_imu_rx_ = rclcpp::Time(0, 0, timeout_clock_->get_clock_type());
+    has_imu_msg_ = false;
+  }
+  if (last_rangefinder_rx_.get_clock_type() != timeout_clock_->get_clock_type()) {
+    last_rangefinder_rx_ = rclcpp::Time(0, 0, timeout_clock_->get_clock_type());
+    has_rangefinder_msg_ = false;
+  }
 
   get_parameter("rate.external_loop_control", rate_external_loop_control_);
   get_parameter("rate.internal_loop_control", rate_internal_loop_control_);
@@ -247,10 +287,31 @@ void ControlManagerNode::get_parameters()
   get_parameter("takeoff.height", takeoff_height_);
   get_parameter("takeoff.speed", takeoff_speed_);
   get_parameter("takeoff.position_tolerance", takeoff_position_tolerance_);
+  get_parameter("takeoff.mass_estimation_enabled", takeoff_mass_estimation_enabled_);
 
   get_parameter("land.speed", land_speed_);
+  get_parameter("land.target_z", land_target_z_);
   get_parameter("land.threshold_detect", land_threshold_detect_);
+  get_parameter("land.thrust_filter_tau", land_thrust_filter_tau_);
+  get_parameter("land.confirm_duration", land_confirm_duration_);
+  get_parameter("land.min_reference_penetration", land_min_reference_penetration_);
+  get_parameter("land.max_vertical_speed", land_max_vertical_speed_);
+  get_parameter("land.max_horizontal_speed", land_max_horizontal_speed_);
+  get_parameter("land.max_angular_speed", land_max_angular_speed_);
+  get_parameter("land.max_altitude_excursion", land_max_altitude_excursion_);
+  get_parameter("land.odom_timeout", land_odom_timeout_);
   get_parameter("land.increment_rampdown", land_increment_rampdown_);
+  get_parameter("land.level_on_contact", land_level_on_contact_);
+  get_parameter("land.reversible_rampdown", land_reversible_rampdown_);
+  get_parameter("land.abort_min_throttle", land_abort_min_throttle_);
+  get_parameter("land.abort_drop_distance", land_abort_drop_distance_);
+  get_parameter("land.abort_vertical_speed", land_abort_vertical_speed_);
+  get_parameter("land.abort_angular_speed", land_abort_angular_speed_);
+  get_parameter("land.rangefinder.enabled", land_rangefinder_.enabled);
+  get_parameter("land.rangefinder.max_ground_distance", land_rangefinder_.max_ground_distance);
+  get_parameter("land.rangefinder.abort_hysteresis", land_rangefinder_.abort_hysteresis);
+  get_parameter("land.rangefinder.timeout", land_rangefinder_.timeout);
+  get_parameter("land.rangefinder.fallback_if_unhealthy", land_rangefinder_.fallback_if_unhealthy);
 
   get_parameter("filter_params.butterworth.gyro_a", aux);
   gyro_a_ = aux.as_double_array();
@@ -362,8 +423,54 @@ void ControlManagerNode::validate_parameters() const
   if (land_speed_ <= 0.0) {
     throw std::runtime_error("land.speed must be > 0");
   }
-  if (land_increment_rampdown_ <= 0.0) {
+  if (!std::isfinite(land_target_z_)) {
+    throw std::runtime_error("land.target_z must be finite");
+  }
+  if (!std::isfinite(land_threshold_detect_) || land_threshold_detect_ <= 0.0 ||
+    land_threshold_detect_ > 1.0)
+  {
+    throw std::runtime_error("land.threshold_detect must be in (0, 1]");
+  }
+  if (!std::isfinite(land_thrust_filter_tau_) || land_thrust_filter_tau_ < 0.0) {
+    throw std::runtime_error("land.thrust_filter_tau must be >= 0");
+  }
+  if (!std::isfinite(land_confirm_duration_) || land_confirm_duration_ < 0.0) {
+    throw std::runtime_error("land.confirm_duration must be >= 0");
+  }
+  if (!std::isfinite(land_min_reference_penetration_) || land_min_reference_penetration_ < 0.0) {
+    throw std::runtime_error("land.min_reference_penetration must be >= 0");
+  }
+  if (
+    !std::isfinite(land_max_vertical_speed_) || land_max_vertical_speed_ <= 0.0 ||
+    !std::isfinite(land_max_horizontal_speed_) || land_max_horizontal_speed_ <= 0.0 ||
+    !std::isfinite(land_max_angular_speed_) || land_max_angular_speed_ <= 0.0 ||
+    !std::isfinite(land_max_altitude_excursion_) || land_max_altitude_excursion_ < 0.0)
+  {
+    throw std::runtime_error("land kinematic thresholds must be finite and positive");
+  }
+  if (!std::isfinite(land_odom_timeout_) || land_odom_timeout_ <= 0.0) {
+    throw std::runtime_error("land.odom_timeout must be > 0");
+  }
+  if (!std::isfinite(land_increment_rampdown_) || land_increment_rampdown_ <= 0.0) {
     throw std::runtime_error("land.increment_rampdown must be > 0");
+  }
+  if (
+    !std::isfinite(land_abort_min_throttle_) || land_abort_min_throttle_ < 0.0 ||
+    land_abort_min_throttle_ > 1.0 || !std::isfinite(land_abort_drop_distance_) ||
+    land_abort_drop_distance_ <= 0.0 || !std::isfinite(land_abort_vertical_speed_) ||
+    land_abort_vertical_speed_ <= 0.0 || !std::isfinite(land_abort_angular_speed_) ||
+    land_abort_angular_speed_ <= 0.0)
+  {
+    throw std::runtime_error("land abort thresholds must be valid positive numbers");
+  }
+  if (
+    !std::isfinite(land_rangefinder_.max_ground_distance) ||
+    land_rangefinder_.max_ground_distance <= 0.0 ||
+    !std::isfinite(land_rangefinder_.abort_hysteresis) ||
+    land_rangefinder_.abort_hysteresis < 0.0 ||
+    !std::isfinite(land_rangefinder_.timeout) || land_rangefinder_.timeout <= 0.0)
+  {
+    throw std::runtime_error("land.rangefinder thresholds must be finite and valid");
   }
   if (reference_timeout_sec_ <= 0.0) {
     throw std::runtime_error("reference.timeout must be > 0");
@@ -397,10 +504,14 @@ void ControlManagerNode::configure_pub_sub()
     "planning_diagnostics_in", rclcpp::QoS(1).reliable().transient_local(),
     std::bind(&ControlManagerNode::planning_diagnostics_callback, this, std::placeholders::_1));
 
+  sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(
+    "imu_in", sensor_qos,
+    std::bind(&ControlManagerNode::imu_callback, this, std::placeholders::_1));
+  sub_rangefinder_ = create_subscription<sensor_msgs::msg::Range>(
+    "rangefinder_in", sensor_qos,
+    std::bind(&ControlManagerNode::rangefinder_callback, this, std::placeholders::_1));
+
   if (!angular_rates_and_thrust_mode_) {
-    sub_imu_ = create_subscription<sensor_msgs::msg::Imu>(
-      "imu_in", sensor_qos,
-      std::bind(&ControlManagerNode::imu_callback, this, std::placeholders::_1));
     sub_motor_speed_ = create_subscription<laser_msgs::msg::MotorSpeedStamped>(
       "motor_speed_estimation_in", sensor_qos,
       std::bind(&ControlManagerNode::motor_speed_callback, this, std::placeholders::_1));
@@ -464,15 +575,18 @@ void ControlManagerNode::configure_classes()
   motor_speed_estimated_ = Eigen::VectorXd::Zero(controller_multirotor_params_.n_motors);
   last_angular_speed_ = Eigen::Vector3d::Zero();
   angular_acceleration_estimated_ = Eigen::Vector3d::Zero();
+  estimated_mass_ = controller_multirotor_params_.mass;
+  estimated_mass_for_detect_landing_ = controller_multirotor_params_.mass;
+  diagnostics_.estimated_mass = estimated_mass_;
 
   nmpc_controller_ =
     laser_uav_controllers::NmpcController(controller_multirotor_params_, acados_params_);
 
-  if (!angular_rates_and_thrust_mode_) {
-    btw_gyro_x_ = laser_uav_lib::IIRFilter(gyro_a_, gyro_b_);
-    btw_gyro_y_ = laser_uav_lib::IIRFilter(gyro_a_, gyro_b_);
-    btw_gyro_z_ = laser_uav_lib::IIRFilter(gyro_a_, gyro_b_);
+  btw_gyro_x_ = laser_uav_lib::IIRFilter(gyro_a_, gyro_b_);
+  btw_gyro_y_ = laser_uav_lib::IIRFilter(gyro_a_, gyro_b_);
+  btw_gyro_z_ = laser_uav_lib::IIRFilter(gyro_a_, gyro_b_);
 
+  if (!angular_rates_and_thrust_mode_) {
     btw_motors_.clear();
     for (int i = 0; i < controller_multirotor_params_.n_motors; ++i) {
       btw_motors_.emplace_back(motor_a_, motor_b_);
@@ -501,6 +615,12 @@ void ControlManagerNode::odometry_callback(const nav_msgs::msg::Odometry & msg)
     return;
   }
   odometry_ = msg;
+  const int64_t stamp_ns = rclcpp::Time(msg.header.stamp).nanoseconds();
+  if (stamp_ns == 0 || stamp_ns > last_odometry_msg_stamp_) {
+    last_odom_advancing_rx_ = timeout_clock_->now();
+    last_odometry_msg_stamp_ = stamp_ns;
+    ++odom_advancing_count_;
+  }
 
   diagnostics_.current_norm_speed = std::sqrt(
     std::pow(msg.twist.twist.linear.x, 2) + std::pow(msg.twist.twist.linear.y, 2) +
@@ -546,13 +666,32 @@ void ControlManagerNode::imu_callback(const sensor_msgs::msg::Imu & msg)
     return;
   }
 
-  Eigen::Vector3d current;
-  current << btw_gyro_x_.iterate(msg.angular_velocity.x),
-    btw_gyro_y_.iterate(msg.angular_velocity.y), btw_gyro_z_.iterate(msg.angular_velocity.z);
+  const auto & w = msg.angular_velocity;
+  if (!std::isfinite(w.x) || !std::isfinite(w.y) || !std::isfinite(w.z)) {
+    return;
+  }
 
-  const double dt = 1.0 / rate_internal_loop_control_;
-  angular_acceleration_estimated_ = (current - last_angular_speed_) / dt;
+  Eigen::Vector3d current;
+  current << btw_gyro_x_.iterate(w.x), btw_gyro_y_.iterate(w.y), btw_gyro_z_.iterate(w.z);
+
+  if (!angular_rates_and_thrust_mode_ && rate_internal_loop_control_ > 0.0) {
+    const double dt = 1.0 / rate_internal_loop_control_;
+    angular_acceleration_estimated_ = (current - last_angular_speed_) / dt;
+  }
   last_angular_speed_ = current;
+  last_imu_rx_ = timeout_clock_->now();
+  has_imu_msg_ = true;
+}
+
+void ControlManagerNode::rangefinder_callback(const sensor_msgs::msg::Range & msg)
+{
+  if (!is_active_) {
+    return;
+  }
+
+  rangefinder_msg_ = msg;
+  last_rangefinder_rx_ = timeout_clock_->now();
+  has_rangefinder_msg_ = true;
 }
 
 void ControlManagerNode::motor_speed_callback(const laser_msgs::msg::MotorSpeedStamped & msg)
@@ -836,6 +975,7 @@ void ControlManagerNode::takeoff_service_callback(
   requested_land_ = false;
   land_done_ = false;
   land_rampdown_ = false;
+  reset_landing_confirmation();
   emergency_hover_ = false;
   diagnostics_.have_goal = true;
   calculate_rmse_ = false;
@@ -869,7 +1009,7 @@ void ControlManagerNode::land_service_callback(
     return;
   }
 
-  if (land_done_ || requested_land_) {
+  if (land_done_ || requested_land_ || land_rampdown_) {
     response->success = false;
     response->message = "land failed: UAV already landed/landing";
     return;
@@ -881,13 +1021,16 @@ void ControlManagerNode::land_service_callback(
     return;
   }
 
+  reset_landing_confirmation();
   requested_land_ = true;
+  land_done_ = false;
+  land_rampdown_ = false;
   cancel_benchmark();
   requested_takeoff_ = false;
   takeoff_done_ = false;
   emergency_hover_ = false;
   diagnostics_.have_goal = true;
-  start_vertical_reference(-1.0, land_speed_);
+  start_vertical_reference(compute_land_target_z(), land_speed_);
   finish_rmse_run();
 
   response->success = true;
@@ -1166,6 +1309,270 @@ bool ControlManagerNode::external_goal_reached(const laser_msgs::msg::ReferenceS
   return pos_error < goal_position_tolerance_ && yaw_error < goal_heading_tolerance_;
 }
 
+void ControlManagerNode::reset_landing_confirmation()
+{
+  filtered_thrust_ratio_ = 1.0;
+  has_land_filter_time_ = false;
+  land_confirm_active_ = false;
+  land_confirm_start_odom_count_ = odom_advancing_count_;
+  land_window_min_z_ = 0.0;
+  land_window_max_z_ = 0.0;
+}
+
+void ControlManagerNode::reset_landing_state()
+{
+  requested_land_ = false;
+  land_done_ = true;
+  land_rampdown_ = false;
+  land_start_rampdown_ = 0.0;
+  land_touchdown_z_ = 0.0;
+  last_commanded_throttle_ = NAN;
+  diagnostics_.current_control_rampdown = NAN;
+  reset_landing_confirmation();
+}
+
+double ControlManagerNode::compute_land_target_z() const
+{
+  return std::min(land_target_z_, commanded_reference_.pose.position.z - 0.5);
+}
+
+bool ControlManagerNode::is_odometry_fresh() const
+{
+  if (!received_first_odometry_msg_ || odom_advancing_count_ == 0) {
+    return false;
+  }
+  if (last_odom_advancing_rx_.get_clock_type() != timeout_clock_->get_clock_type()) {
+    return false;
+  }
+  const double age = (timeout_clock_->now() - last_odom_advancing_rx_).seconds();
+  return age >= 0.0 && age <= land_odom_timeout_;
+}
+
+bool ControlManagerNode::is_rangefinder_healthy(double & range_m) const
+{
+  if (!has_rangefinder_msg_) {
+    return false;
+  }
+  if (last_rangefinder_rx_.get_clock_type() != timeout_clock_->get_clock_type()) {
+    return false;
+  }
+  const double age = (timeout_clock_->now() - last_rangefinder_rx_).seconds();
+  if (age < 0.0 || age > land_rangefinder_.timeout) {
+    return false;
+  }
+  const double r = static_cast<double>(rangefinder_msg_.range);
+  const double max_r = static_cast<double>(rangefinder_msg_.max_range);
+  if (!std::isfinite(r) || r < 0.0) {
+    return false;
+  }
+  if (max_r > 0.0 && r >= max_r) {
+    return false;
+  }
+  range_m = r;
+  return true;
+}
+
+Eigen::Vector3d ControlManagerNode::compute_world_linear_velocity() const
+{
+  const auto & q_msg = odometry_.pose.pose.orientation;
+  const auto & v_msg = odometry_.twist.twist.linear;
+  Eigen::Quaterniond q(q_msg.w, q_msg.x, q_msg.y, q_msg.z);
+  if (q.norm() < 1e-9) {
+    return Eigen::Vector3d(v_msg.x, v_msg.y, v_msg.z);
+  }
+  q.normalize();
+  return q.toRotationMatrix() * Eigen::Vector3d(v_msg.x, v_msg.y, v_msg.z);
+}
+
+Eigen::Vector3d ControlManagerNode::compute_body_angular_velocity() const
+{
+  if (
+    has_imu_msg_ &&
+    last_imu_rx_.get_clock_type() == timeout_clock_->get_clock_type())
+  {
+    const double imu_age = (timeout_clock_->now() - last_imu_rx_).seconds();
+    if (imu_age >= 0.0 && imu_age <= land_odom_timeout_) {
+      return last_angular_speed_;
+    }
+  }
+  const auto & w = odometry_.twist.twist.angular;
+  return Eigen::Vector3d(w.x, w.y, w.z);
+}
+
+bool ControlManagerNode::should_abort_land_rampdown(std::string & reason) const
+{
+  if (!land_reversible_rampdown_ || land_start_rampdown_ <= land_abort_min_throttle_) {
+    return false;
+  }
+
+  if (is_odometry_fresh()) {
+    const double z_drop = land_touchdown_z_ - odometry_.pose.pose.position.z;
+    if (z_drop > land_abort_drop_distance_) {
+      reason = "altitude dropped during rampdown";
+      return true;
+    }
+    const Eigen::Vector3d v_world = compute_world_linear_velocity();
+    // Require genuine downward displacement alongside negative velocity to ignore GPS/EKF vz
+    // jitter while the skids rest on the surface.
+    if (z_drop > 0.02 && v_world.z() < -land_abort_vertical_speed_) {
+      reason = "downward velocity exceeded abort threshold";
+      return true;
+    }
+  }
+
+  if (compute_body_angular_velocity().norm() > land_abort_angular_speed_) {
+    reason = "angular rate spike detected during rampdown";
+    return true;
+  }
+
+  double range_m = 0.0;
+  if (land_rangefinder_.enabled && is_rangefinder_healthy(range_m)) {
+    const double abort_height =
+      land_rangefinder_.max_ground_distance + land_rangefinder_.abort_hysteresis;
+    if (range_m > abort_height) {
+      reason = "rangefinder height rose above landing threshold";
+      return true;
+    }
+  }
+
+  return false;
+}
+
+void ControlManagerNode::recover_from_aborted_rampdown()
+{
+  land_rampdown_ = false;
+  requested_land_ = true;
+  land_done_ = false;
+  diagnostics_.is_fly = true;
+  diagnostics_.have_goal = true;
+  diagnostics_.current_control_rampdown = NAN;
+  reset_landing_confirmation();
+  // Re-anchor vertical reference to current altitude while keeping horizontal hold (x, y, yaw).
+  commanded_reference_.pose.position.z = odometry_.pose.pose.position.z;
+  start_vertical_reference(compute_land_target_z(), land_speed_);
+}
+
+void ControlManagerNode::update_landing_detection(const rclcpp::Time & ros_now)
+{
+  if (!requested_land_) {
+    return;
+  }
+
+  const double effective_mass =
+    (estimated_mass_ > 1e-6) ? estimated_mass_ : controller_multirotor_params_.mass;
+  const double raw_ratio =
+    (effective_mass > 1e-6) ? (estimated_mass_for_detect_landing_ / effective_mass) : 1.0;
+
+  double dt = 1.0 / rate_external_loop_control_;
+  if (has_land_filter_time_) {
+    const double elapsed = (ros_now - last_land_filter_time_).seconds();
+    if (elapsed > 1e-4) {
+      dt = std::min(elapsed, 0.25);
+    }
+  }
+  last_land_filter_time_ = ros_now;
+  has_land_filter_time_ = true;
+  const double alpha =
+    (land_thrust_filter_tau_ > 1e-6) ? (dt / (land_thrust_filter_tau_ + dt)) : 1.0;
+  filtered_thrust_ratio_ += alpha * (raw_ratio - filtered_thrust_ratio_);
+
+  const bool odom_fresh = is_odometry_fresh();
+  const double z_odom = odometry_.pose.pose.position.z;
+  const double ref_penetration = z_odom - commanded_reference_.pose.position.z;
+  const Eigen::Vector3d v_world = compute_world_linear_velocity();
+  const Eigen::Vector3d body_omega = compute_body_angular_velocity();
+
+  RCLCPP_INFO_THROTTLE(
+    get_logger(), *get_clock(), 2500,
+    "Landing monitor: ratio_lpf=%.3f (raw=%.3f) ref_pen=%.3f m vz=%.3f m/s omega=%.3f rad/s",
+    filtered_thrust_ratio_, raw_ratio, ref_penetration, v_world.z(), body_omega.norm());
+
+  const bool thrust_unloaded =
+    (filtered_thrust_ratio_ <= land_threshold_detect_) &&
+    (raw_ratio <= land_threshold_detect_ + 0.05);
+  const bool ref_penetrated = (ref_penetration >= land_min_reference_penetration_);
+  const bool kinematics_at_rest =
+    (std::abs(v_world.z()) <= land_max_vertical_speed_) &&
+    (v_world.head<2>().norm() <= land_max_horizontal_speed_) &&
+    (body_omega.norm() <= land_max_angular_speed_);
+
+  bool criteria_met = odom_fresh && thrust_unloaded && ref_penetrated && kinematics_at_rest;
+
+  if (land_rangefinder_.enabled) {
+    double range_m = 0.0;
+    if (is_rangefinder_healthy(range_m)) {
+      criteria_met = criteria_met && (range_m <= land_rangefinder_.max_ground_distance);
+    } else if (land_rangefinder_.fallback_if_unhealthy) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "Landing rangefinder unavailable/unhealthy; falling back to Layer 3 detection.");
+    } else {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "Landing rangefinder unavailable/unhealthy and fallback disabled; blocking touchdown.");
+      criteria_met = false;
+    }
+  }
+
+  if (!criteria_met) {
+    land_confirm_active_ = false;
+    return;
+  }
+
+  // Only once all touchdown criteria hold (unloaded thrust, stalled kinematics, penetrated ref,
+  // and rangefinder gate when healthy), release residual horizontal position error so NMPC stops
+  // fighting skid ground friction with pitch/roll tilt during the confirmation window.
+  if (land_level_on_contact_) {
+    vertical_start_reference_.pose.position.x = odometry_.pose.pose.position.x;
+    vertical_start_reference_.pose.position.y = odometry_.pose.pose.position.y;
+    hold_reference_.pose.position.x = odometry_.pose.pose.position.x;
+    hold_reference_.pose.position.y = odometry_.pose.pose.position.y;
+  }
+
+  if (!land_confirm_active_) {
+    land_confirm_active_ = true;
+    land_confirm_start_ros_ = ros_now;
+    land_confirm_start_odom_count_ = odom_advancing_count_;
+    land_window_min_z_ = z_odom;
+    land_window_max_z_ = z_odom;
+  } else {
+    land_window_min_z_ = std::min(land_window_min_z_, z_odom);
+    land_window_max_z_ = std::max(land_window_max_z_, z_odom);
+    if ((land_window_max_z_ - land_window_min_z_) > land_max_altitude_excursion_) {
+      land_confirm_start_ros_ = ros_now;
+      land_confirm_start_odom_count_ = odom_advancing_count_;
+      land_window_min_z_ = z_odom;
+      land_window_max_z_ = z_odom;
+      return;
+    }
+  }
+
+  const double confirmed_elapsed = (ros_now - land_confirm_start_ros_).seconds();
+  const bool odom_advanced_in_window =
+    (land_confirm_duration_ <= 0.0) || (odom_advancing_count_ > land_confirm_start_odom_count_);
+  if (confirmed_elapsed < land_confirm_duration_ || !odom_advanced_in_window) {
+    return;
+  }
+
+  const double hover_throttle = laser_uav_controllers::thrustToThrotle(
+    controller_multirotor_params_.motor_curve_a, controller_multirotor_params_.motor_curve_b,
+    (effective_mass * kGravity) / controller_multirotor_params_.n_motors);
+  land_start_rampdown_ = std::isfinite(last_commanded_throttle_) ?
+    std::clamp(last_commanded_throttle_, 0.0, hover_throttle) : hover_throttle;
+  land_touchdown_z_ = z_odom;
+  requested_land_ = false;
+  land_done_ = false;
+  land_rampdown_ = true;
+  land_confirm_active_ = false;
+  diagnostics_.have_goal = true;
+  diagnostics_.is_fly = true;
+  RCLCPP_INFO(
+    get_logger(),
+    "Landing touchdown confirmed at z=%.3f m (ratio_lpf=%.3f, ref_pen=%.3f m, window=%.2f s); "
+    "starting reversible rampdown from throttle=%.3f.",
+    z_odom, filtered_thrust_ratio_, ref_penetration, confirmed_elapsed, land_start_rampdown_);
+}
+
 void ControlManagerNode::external_loop_timer_callback()
 {
   if (!is_active_ || lock_control_inputs_ || !received_first_odometry_msg_) {
@@ -1175,48 +1582,59 @@ void ControlManagerNode::external_loop_timer_callback()
   const auto start_iteration = std::chrono::high_resolution_clock::now();
   const auto ros_now = get_clock()->now();
 
-  // Landing rampdown is retained exactly as a terminal control phase and has priority over NMPC.
   if (land_rampdown_) {
-    RCLCPP_INFO_THROTTLE(
-      get_logger(), *get_clock(), 1000, "Land ramp down: %.3f", land_start_rampdown_);
-
-    if (angular_rates_and_thrust_mode_) {
-      laser_msgs::msg::AttitudeRatesAndThrust msg;
-      msg.total_thrust_normalized = land_start_rampdown_;
-      msg.roll_rate = 0.0;
-      msg.pitch_rate = 0.0;
-      msg.yaw_rate = 0.0;
-      pub_attitude_rates_and_thrust_reference_->publish(msg);
+    std::string abort_reason;
+    if (should_abort_land_rampdown(abort_reason)) {
+      RCLCPP_WARN(
+        get_logger(),
+        "Landing rampdown aborted at throttle %.3f (%s); restoring NMPC descent.",
+        land_start_rampdown_, abort_reason.c_str());
+      recover_from_aborted_rampdown();
     } else {
-      laser_msgs::msg::MotorSpeedStamped msg;
-      msg.header.stamp = ros_now;
-      msg.data.data.assign(
-        static_cast<std::size_t>(controller_multirotor_params_.n_motors), land_start_rampdown_);
-      pub_motor_speed_reference_->publish(msg);
+      RCLCPP_INFO_THROTTLE(
+        get_logger(), *get_clock(), 1000, "Land ramp down: %.3f", land_start_rampdown_);
+
+      if (angular_rates_and_thrust_mode_) {
+        laser_msgs::msg::AttitudeRatesAndThrust msg;
+        msg.total_thrust_normalized = land_start_rampdown_;
+        msg.roll_rate = 0.0;
+        msg.pitch_rate = 0.0;
+        msg.yaw_rate = 0.0;
+        pub_attitude_rates_and_thrust_reference_->publish(msg);
+      } else {
+        laser_msgs::msg::MotorSpeedStamped msg;
+        msg.header.stamp = ros_now;
+        msg.data.data.assign(
+          static_cast<std::size_t>(controller_multirotor_params_.n_motors), land_start_rampdown_);
+        pub_motor_speed_reference_->publish(msg);
+      }
+
+      diagnostics_.last_control_input.unit_of_measurement = "N";
+      diagnostics_.last_control_input.data = std::vector<double>(
+        static_cast<std::size_t>(controller_multirotor_params_.n_motors),
+        laser_uav_controllers::throtleToThrust(
+          controller_multirotor_params_.motor_curve_a, controller_multirotor_params_.motor_curve_b,
+          land_start_rampdown_));
+      diagnostics_.current_control_rampdown = land_start_rampdown_;
+
+      if (land_start_rampdown_ <= 0.0) {
+        land_start_rampdown_ = 0.0;
+        land_rampdown_ = false;
+        land_done_ = true;
+        diagnostics_.have_goal = false;
+        diagnostics_.is_fly = false;
+        lock_control_inputs_ = true;
+        RCLCPP_INFO(get_logger(), "Landing rampdown finished; control inputs locked.");
+      } else {
+        land_start_rampdown_ = std::max(0.0, land_start_rampdown_ - land_increment_rampdown_);
+      }
+
+      diagnostics_.control_iteration_duration_ms =
+        std::chrono::duration<double, std::milli>(
+          std::chrono::high_resolution_clock::now() - start_iteration)
+          .count();
+      return;
     }
-
-    diagnostics_.last_control_input.unit_of_measurement = "N";
-    diagnostics_.last_control_input.data = std::vector<double>(
-      static_cast<std::size_t>(controller_multirotor_params_.n_motors),
-      laser_uav_controllers::throtleToThrust(
-        controller_multirotor_params_.motor_curve_a, controller_multirotor_params_.motor_curve_b,
-        land_start_rampdown_));
-    diagnostics_.current_control_rampdown = land_start_rampdown_;
-
-    if (land_start_rampdown_ <= 0.0) {
-      land_start_rampdown_ = 0.0;
-      land_rampdown_ = false;
-      lock_control_inputs_ = true;
-      RCLCPP_INFO(get_logger(), "Landing rampdown finished; control inputs locked.");
-    } else {
-      land_start_rampdown_ = std::max(0.0, land_start_rampdown_ - land_increment_rampdown_);
-    }
-
-    diagnostics_.control_iteration_duration_ms =
-      std::chrono::duration<double, std::milli>(
-        std::chrono::high_resolution_clock::now() - start_iteration)
-        .count();
-    return;
   }
 
   diagnostics_.current_control_rampdown = NAN;
@@ -1248,6 +1666,7 @@ void ControlManagerNode::external_loop_timer_callback()
     msg.total_thrust_normalized = laser_uav_controllers::thrustToThrotle(
       controller_multirotor_params_.motor_curve_a, controller_multirotor_params_.motor_curve_b,
       nmpc_solution_.second.sum() / controller_multirotor_params_.n_motors);
+    last_commanded_throttle_ = msg.total_thrust_normalized;
     msg.roll_rate = nmpc_solution_.first(0);
     msg.pitch_rate = nmpc_solution_.first(1);
     msg.yaw_rate = nmpc_solution_.first(2);
@@ -1257,44 +1676,34 @@ void ControlManagerNode::external_loop_timer_callback()
     pub_attitude_rates_and_thrust_reference_->publish(msg);
   }
 
-  // Takeoff completion + original mass-estimation concept.
+  // Takeoff completion + optional mass-estimation concept.
   if (requested_takeoff_ && !emergency_hover_) {
     const double z_error = std::abs(odometry_.pose.pose.position.z - takeoff_height_);
     if (
       (ros_now - vertical_start_time_).seconds() >= vertical_duration_ &&
       z_error < takeoff_position_tolerance_) {
-      if (estimate_mass()) {
+      const bool mass_ready = !takeoff_mass_estimation_enabled_ || estimate_mass();
+      if (mass_ready) {
         requested_takeoff_ = false;
         takeoff_done_ = true;
         land_done_ = false;
         diagnostics_.is_fly = true;
         diagnostics_.have_goal = false;
-        RCLCPP_INFO(
-          get_logger(), "Takeoff done; waiting for/accepting external planner trajectories.");
+        if (!takeoff_mass_estimation_enabled_) {
+          RCLCPP_INFO(
+            get_logger(),
+            "Takeoff done (mass estimation disabled; keeping configured mass %.3f kg); "
+            "waiting for/accepting external planner trajectories.",
+            estimated_mass_);
+        } else {
+          RCLCPP_INFO(
+            get_logger(), "Takeoff done; waiting for/accepting external planner trajectories.");
+        }
       }
     }
   }
 
-  // Touchdown detection and rampdown retained from the original control manager.
-  if (requested_land_) {
-    RCLCPP_INFO_THROTTLE(
-      get_logger(), *get_clock(), 2500, "Current estimated mass for landing detection: %.3f kg",
-      estimated_mass_for_detect_landing_);
-
-    if (estimated_mass_for_detect_landing_ <= estimated_mass_ * land_threshold_detect_) {
-      requested_land_ = false;
-      land_done_ = true;
-      diagnostics_.have_goal = false;
-      diagnostics_.is_fly = false;
-      land_rampdown_ = true;
-      land_start_rampdown_ = laser_uav_controllers::thrustToThrotle(
-        controller_multirotor_params_.motor_curve_a, controller_multirotor_params_.motor_curve_b,
-        (estimated_mass_ * kGravity) / controller_multirotor_params_.n_motors);
-      RCLCPP_INFO(
-        get_logger(), "Landing detected at estimated supported mass %.3f kg; starting rampdown.",
-        estimated_mass_for_detect_landing_);
-    }
-  }
+  update_landing_detection(ros_now);
 
   diagnostics_.control_iteration_duration_ms =
     std::chrono::duration<double, std::milli>(
@@ -1323,11 +1732,17 @@ void ControlManagerNode::internal_loop_timer_callback()
 
   laser_msgs::msg::MotorSpeedStamped msg;
   msg.header.stamp = get_clock()->now();
+  double throttle_sum = 0.0;
   for (Eigen::Index i = 0; i < indi_thrust.size(); ++i) {
-    msg.data.data.push_back(laser_uav_controllers::thrustToThrotle(
+    const double throttle = laser_uav_controllers::thrustToThrotle(
       controller_multirotor_params_.motor_curve_a, controller_multirotor_params_.motor_curve_b,
       indi_thrust(i), controller_multirotor_params_.thrust_max,
-      controller_multirotor_params_.thrust_min));
+      controller_multirotor_params_.thrust_min);
+    msg.data.data.push_back(throttle);
+    throttle_sum += throttle;
+  }
+  if (indi_thrust.size() > 0) {
+    last_commanded_throttle_ = throttle_sum / static_cast<double>(indi_thrust.size());
   }
 
   pub_motor_speed_reference_->publish(msg);

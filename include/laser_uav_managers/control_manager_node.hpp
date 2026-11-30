@@ -22,6 +22,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 
 #include <sensor_msgs/msg/imu.hpp>
+#include <sensor_msgs/msg/range.hpp>
 
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -52,6 +53,15 @@ struct SafeArea
   std::vector<double> x{-1000.0, 1000.0};
   std::vector<double> y{-1000.0, 1000.0};
   std::vector<double> z{-1000.0, 1000.0};
+};
+
+struct LandingRangefinderConfig
+{
+  bool enabled{false};
+  double max_ground_distance{0.25};
+  double abort_hysteresis{0.05};
+  double timeout{0.50};
+  bool fallback_if_unhealthy{true};
 };
 
 /**
@@ -88,6 +98,7 @@ private:
   void odometry_callback(const nav_msgs::msg::Odometry & msg);
   void imu_callback(const sensor_msgs::msg::Imu & msg);
   void motor_speed_callback(const laser_msgs::msg::MotorSpeedStamped & msg);
+  void rangefinder_callback(const sensor_msgs::msg::Range & msg);
   void api_diagnostics_callback(const laser_msgs::msg::ApiPx4Diagnostics & msg);
   void reference_horizon_callback(const ReferenceHorizon & msg);
   void planning_diagnostics_callback(const PlanningDiagnostics & msg);
@@ -141,11 +152,22 @@ private:
   void start_rmse_run_if_needed();
   void finish_rmse_run();
   void publish_reference_path(const std::vector<laser_msgs::msg::ReferenceState> & horizon);
+  void reset_landing_confirmation();
+  void reset_landing_state();
+  double compute_land_target_z() const;
+  bool is_odometry_fresh() const;
+  bool is_rangefinder_healthy(double & range_m) const;
+  Eigen::Vector3d compute_world_linear_velocity() const;
+  Eigen::Vector3d compute_body_angular_velocity() const;
+  void update_landing_detection(const rclcpp::Time & ros_now);
+  bool should_abort_land_rampdown(std::string & reason) const;
+  void recover_from_aborted_rampdown();
 
   // Subscribers
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr sub_odometry_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu_;
   rclcpp::Subscription<laser_msgs::msg::MotorSpeedStamped>::SharedPtr sub_motor_speed_;
+  rclcpp::Subscription<sensor_msgs::msg::Range>::SharedPtr sub_rangefinder_;
   rclcpp::Subscription<laser_msgs::msg::ApiPx4Diagnostics>::SharedPtr sub_api_diagnostics_;
   rclcpp::Subscription<ReferenceHorizon>::SharedPtr sub_reference_horizon_;
   rclcpp::Subscription<PlanningDiagnostics>::SharedPtr sub_planning_diagnostics_;
@@ -229,15 +251,52 @@ private:
   double takeoff_height_{0.0};
   double takeoff_speed_{0.0};
   double takeoff_position_tolerance_{0.10};
+  bool takeoff_mass_estimation_enabled_{true};
   double vertical_duration_{0.0};
   double vertical_target_z_{0.0};
   rclcpp::Time vertical_start_time_{0, 0, RCL_ROS_TIME};
   bool vertical_time_started_{false};
 
-  double land_speed_{0.2};
-  double land_threshold_detect_{0.8};
-  double land_increment_rampdown_{0.05};
+  double land_speed_{0.3};
+  double land_target_z_{-1.0};
+  double land_threshold_detect_{0.75};
+  double land_thrust_filter_tau_{0.10};
+  double land_confirm_duration_{0.25};
+  double land_min_reference_penetration_{0.08};
+  double land_max_vertical_speed_{0.22};
+  double land_max_horizontal_speed_{0.25};
+  double land_max_angular_speed_{0.35};
+  double land_max_altitude_excursion_{0.06};
+  double land_odom_timeout_{0.25};
+  double land_increment_rampdown_{0.015};
+  bool land_level_on_contact_{true};
+  bool land_reversible_rampdown_{true};
+  double land_abort_min_throttle_{0.18};
+  double land_abort_drop_distance_{0.06};
+  double land_abort_vertical_speed_{0.25};
+  double land_abort_angular_speed_{0.45};
+  LandingRangefinderConfig land_rangefinder_;
+
   double land_start_rampdown_{0.0};
+  double last_commanded_throttle_{NAN};
+  double filtered_thrust_ratio_{1.0};
+  bool has_land_filter_time_{false};
+  rclcpp::Time last_land_filter_time_{0, 0, RCL_ROS_TIME};
+  bool land_confirm_active_{false};
+  rclcpp::Time land_confirm_start_ros_{0, 0, RCL_ROS_TIME};
+  uint64_t land_confirm_start_odom_count_{0};
+  double land_window_min_z_{0.0};
+  double land_window_max_z_{0.0};
+  double land_touchdown_z_{0.0};
+
+  uint64_t odom_advancing_count_{0};
+  int64_t last_odometry_msg_stamp_{-1};
+  rclcpp::Time last_odom_advancing_rx_{0, 0, RCL_STEADY_TIME};
+  bool has_imu_msg_{false};
+  rclcpp::Time last_imu_rx_{0, 0, RCL_STEADY_TIME};
+  bool has_rangefinder_msg_{false};
+  sensor_msgs::msg::Range rangefinder_msg_;
+  rclcpp::Time last_rangefinder_rx_{0, 0, RCL_STEADY_TIME};
 
   rclcpp::Time mass_estimation_time_start_{0, 0, RCL_ROS_TIME};
   double estimated_mass_{0.0};

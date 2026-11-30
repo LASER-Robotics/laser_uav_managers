@@ -74,6 +74,7 @@ def generate_launch_description():
         ('reference_horizon_topic', '/' + uav_name + '/planning_manager/reference_horizon'),
         ('planning_diagnostics_topic', '/' + uav_name + '/planning_manager/diagnostics'),
         ('motor_speed_estimation_topic', '/' + uav_name + '/hw_api/motor_speed_estimated'),
+        ('rangefinder_topic', '/' + uav_name + '/hw_api/garmin'),
     ]:
         declared_arguments.append(
             DeclareLaunchArgument(argument_name, default_value=default_topic)
@@ -97,6 +98,7 @@ def generate_launch_description():
             ('/' + uav_name + '/motor_speed_estimation_in',
              LaunchConfiguration('motor_speed_estimation_topic')),
             ('/' + uav_name + '/imu_in', '/' + uav_name + '/hw_api/imu'),
+            ('/' + uav_name + '/rangefinder_in', LaunchConfiguration('rangefinder_topic')),
             ('/' + uav_name + '/motor_speed_reference_out', '/' +
              uav_name + '/control_manager/motor_speed_reference'),
             ('/' + uav_name + '/diagnostics_out', '/' + uav_name + '/control_manager/diagnostics'),
