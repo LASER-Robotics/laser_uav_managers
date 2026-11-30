@@ -308,6 +308,10 @@ struct PlanningManagerNodeTestAccess
   {
     node.waypoint_hold_time_ = 0.0;
   }
+  static void hold_time(PlanningManagerNode & node, double seconds)
+  {
+    node.waypoint_hold_time_ = seconds;
+  }
   static void wait(PlanningManagerNode & node)
   {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -973,6 +977,42 @@ TEST_F(ReferenceHorizonsTest, MincoStopsAtEachWaypointAndCompletesTheMission)
   set_time(*planning, Planning::end_time(*planning) + 0.01);
   Planning::ready(*planning, Access::flight(*node), 3.0);
   EXPECT_TRUE(planning_tick().terminal);
+  EXPECT_EQ(Planning::state(*planning), Status::COMPLETED);
+}
+
+TEST_F(ReferenceHorizonsTest, MincoSingleStopWaypointHoldsBeforeCompleting)
+{
+  hover();
+  planner("minco");
+  Planning::hold_time(*planning, 1.0);
+  ASSERT_TRUE(Planning::goal(*planning, 2.0, true, false));
+  Planning::wait(*planning);
+  const double arrived_at = Planning::end_time(*planning) + 0.01;
+  set_time(*planning, arrived_at);
+  Planning::ready(*planning, Access::flight(*node), 2.0);
+  EXPECT_TRUE(planning_tick().terminal);
+  EXPECT_EQ(Planning::state(*planning), Status::TRACKING);
+
+  // Leaving the goal tolerance resets the dwell timer
+  set_time(*planning, arrived_at + 0.50);
+  Planning::ready(*planning, Access::flight(*node), 2.5);
+  planning_tick();
+  EXPECT_EQ(Planning::state(*planning), Status::TRACKING);
+
+  // Returning to the goal requires a full 1.0s continuous hold before completion
+  set_time(*planning, arrived_at + 0.60);
+  Planning::ready(*planning, Access::flight(*node), 2.0);
+  planning_tick();
+  EXPECT_EQ(Planning::state(*planning), Status::TRACKING);
+
+  set_time(*planning, arrived_at + 1.50);
+  Planning::ready(*planning, Access::flight(*node), 2.0);
+  planning_tick();
+  EXPECT_EQ(Planning::state(*planning), Status::TRACKING);
+
+  set_time(*planning, arrived_at + 1.61);
+  Planning::ready(*planning, Access::flight(*node), 2.0);
+  planning_tick();
   EXPECT_EQ(Planning::state(*planning), Status::COMPLETED);
 }
 
