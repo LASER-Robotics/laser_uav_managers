@@ -616,7 +616,7 @@ void ControlManagerNode::odometry_callback(const nav_msgs::msg::Odometry & msg)
   }
   odometry_ = msg;
   const int64_t stamp_ns = rclcpp::Time(msg.header.stamp).nanoseconds();
-  if (stamp_ns == 0 || stamp_ns > last_odometry_msg_stamp_) {
+  if (stamp_ns > 0 && stamp_ns > last_odometry_msg_stamp_) {
     last_odom_advancing_rx_ = timeout_clock_->now();
     last_odometry_msg_stamp_ = stamp_ns;
     ++odom_advancing_count_;
@@ -968,6 +968,7 @@ void ControlManagerNode::takeoff_service_callback(
   const bool is_retakeoff_after_land = (flight_id_ != 0 && land_done_);
 
   requested_takeoff_ = true;
+  flight_id_before_takeoff_ = flight_id_;
   flight_id_ = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
   accepted_mission_id_ = closed_mission_id_ = 0;
   benchmark_.last_mission_id = 0;
@@ -1006,6 +1007,18 @@ void ControlManagerNode::land_service_callback(
   if (!is_active_) {
     response->success = false;
     response->message = "control manager is not active";
+    return;
+  }
+
+  if (requested_takeoff_ && lock_control_inputs_) {
+    requested_takeoff_ = false;
+    flight_id_ = flight_id_before_takeoff_;
+    start_mass_estimation_ = false;
+    reset_landing_state();
+    diagnostics_.have_goal = false;
+    response->success = true;
+    response->message = "pending takeoff canceled";
+    RCLCPP_INFO(get_logger(), "Pending takeoff canceled before control was unlocked.");
     return;
   }
 
@@ -1151,15 +1164,6 @@ double ControlManagerNode::euclidean_distance(
   return std::sqrt(std::pow(p1.x - p2.x, 2) + std::pow(p1.y - p2.y, 2) + std::pow(p1.z - p2.z, 2));
 }
 
-double ControlManagerNode::normalize_heading(double heading)
-{
-  double aux = std::fmod(heading + M_PI, kTwoPi);
-  if (aux < 0.0) {
-    aux += kTwoPi;
-  }
-  return aux - M_PI;
-}
-
 double ControlManagerNode::quaternion_to_heading(const geometry_msgs::msg::Quaternion & q)
 {
   Eigen::Quaterniond qe(q.w, q.x, q.y, q.z);
@@ -1180,11 +1184,6 @@ geometry_msgs::msg::Quaternion ControlManagerNode::heading_to_quaternion(double 
   q.z = std::sin(half);
   q.w = std::cos(half);
   return q;
-}
-
-double ControlManagerNode::heading_error(double current, double target)
-{
-  return std::remainder(target - current, kTwoPi);
 }
 
 void ControlManagerNode::set_hold_reference(const geometry_msgs::msg::Pose & pose)
@@ -1303,9 +1302,10 @@ void ControlManagerNode::finish_rmse_run()
 bool ControlManagerNode::external_goal_reached(const laser_msgs::msg::ReferenceState & goal) const
 {
   const double pos_error = euclidean_distance(odometry_.pose.pose.position, goal.pose.position);
-  const double yaw_error = std::abs(heading_error(
-    quaternion_to_heading(odometry_.pose.pose.orientation),
-    quaternion_to_heading(goal.pose.orientation)));
+  const double yaw_error = std::abs(
+    std::remainder(
+      quaternion_to_heading(goal.pose.orientation) -
+      quaternion_to_heading(odometry_.pose.pose.orientation), kTwoPi));
   return pos_error < goal_position_tolerance_ && yaw_error < goal_heading_tolerance_;
 }
 
@@ -1362,7 +1362,7 @@ bool ControlManagerNode::is_rangefinder_healthy(double & range_m) const
   }
   const double r = static_cast<double>(rangefinder_msg_.range);
   const double max_r = static_cast<double>(rangefinder_msg_.max_range);
-  if (!std::isfinite(r) || r < 0.0) {
+  if (!std::isfinite(r) || r < 0.0 || r < rangefinder_msg_.min_range) {
     return false;
   }
   if (max_r > 0.0 && r >= max_r) {

@@ -86,17 +86,23 @@ struct ControlManagerNodeTestAccess
     msg.max_range = max_range;
     node.rangefinder_callback(msg);
   }
-  static bool request(ControlManagerNode & node, bool land = false)
+  static void api_status(ControlManagerNode & node, bool armed, bool offboard)
+  {
+    laser_msgs::msg::ApiPx4Diagnostics api;
+    api.armed = armed;
+    api.offboard_mode = offboard;
+    node.api_diagnostics_callback(api);
+  }
+  static bool request(ControlManagerNode & node, bool land = false, bool unlock = true)
   {
     auto response = std::make_shared<std_srvs::srv::Trigger::Response>();
     if (land) {
       node.land_service_callback(nullptr, response);
     } else {
       node.takeoff_service_callback(nullptr, response);
-      laser_msgs::msg::ApiPx4Diagnostics api;
-      api.armed = true;
-      api.offboard_mode = true;
-      node.api_diagnostics_callback(api);
+      if (unlock) {
+        api_status(node, true, true);
+      }
     }
     return response->success;
   }
@@ -1470,6 +1476,29 @@ TEST_F(ReferenceHorizonsTest, TakeoffAndHoldDoNotFollowChangingOdometry)
   }
 }
 
+TEST_F(ReferenceHorizonsTest, LandCancelsPendingTakeoffBeforeControlUnlocks)
+{
+  Access::initialize(*node);
+  Access::odometry(*node, 1.0, 0.2, 0.7);
+  ASSERT_TRUE(Access::request(*node, false, false));
+  ASSERT_TRUE(Access::lock_control_inputs(*node));
+
+  ASSERT_TRUE(Access::request(*node, true));
+  EXPECT_TRUE(Access::land_done(*node));
+  EXPECT_FALSE(Access::requested_land(*node));
+  EXPECT_FALSE(Access::have_goal(*node));
+  EXPECT_EQ(Access::flight(*node), 0u);
+  Access::api_status(*node, true, true);
+  EXPECT_TRUE(Access::lock_control_inputs(*node));
+
+  Access::odometry(*node, 1.0, 0.3, 0.7);
+  ASSERT_TRUE(Access::request(*node, false, false));
+  EXPECT_TRUE(Access::lock_control_inputs(*node));
+  Access::api_status(*node, true, true);
+  EXPECT_FALSE(Access::lock_control_inputs(*node));
+  EXPECT_DOUBLE_EQ(Access::tick(*node, 120.0).front().pose.position.z, 0.2);
+}
+
 TEST_F(ReferenceHorizonsTest, LandingStartsFromCommandedReferenceAndRemainsIndependentOfOdometry)
 {
   hover();
@@ -1962,6 +1991,16 @@ TEST_F(ReferenceHorizonsTest, LandingOnElevatedPlatformConfirmsWithoutRangefinde
   EXPECT_FALSE(Access::have_goal(*node));
   EXPECT_TRUE(Access::lock_control_inputs(*node));
   EXPECT_DOUBLE_EQ(Access::rampdown_throttle(*node), 0.0);
+
+  const auto previous_flight = Access::flight(*node);
+  ASSERT_TRUE(Access::request(*node, false, false));
+  EXPECT_TRUE(Access::lock_control_inputs(*node));
+  Access::api_status(*node, true, false);
+  EXPECT_TRUE(Access::lock_control_inputs(*node));
+  Access::api_status(*node, true, true);
+  EXPECT_FALSE(Access::lock_control_inputs(*node));
+  EXPECT_NE(Access::flight(*node), previous_flight);
+  EXPECT_DOUBLE_EQ(Access::tick(*node, t + 0.02).front().pose.position.z, 1.52);
 }
 
 TEST_F(ReferenceHorizonsTest, LandingBlocksTouchdownWhenOdometryFreezes)
@@ -1992,6 +2031,22 @@ TEST_F(ReferenceHorizonsTest, LandingBlocksTouchdownWhenOdometryFreezes)
   EXPECT_FALSE(Access::land_done(*node));
   EXPECT_TRUE(Access::requested_land(*node));
   EXPECT_TRUE(Access::is_fly(*node));
+
+  for (int i = 0; i < 100; ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, 0.0, 1.0, -2.0, 1.52, 0.0);
+    Access::control_step(*node, t);
+    ASSERT_FALSE(Access::land_rampdown(*node));
+  }
+
+  for (int i = 0; i < 40 && !Access::land_rampdown(*node); ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+    Access::control_step(*node, t);
+  }
+  EXPECT_TRUE(Access::land_rampdown(*node));
 }
 
 TEST_F(ReferenceHorizonsTest, ReversibleRampdownAbortsAndRecoversNmpcOnDropOrTilt)
@@ -2109,6 +2164,16 @@ TEST_F(ReferenceHorizonsTest, OptionalRangefinderGatesTouchdownSupportsFallbackA
     EXPECT_FALSE(Access::land_rampdown(*node));
   }
 
+  // A return below the sensor's minimum cannot confirm touchdown with fallback disabled.
+  for (int i = 0; i < 40; ++i) {
+    t += 0.05;
+    set_time(*node, t);
+    Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
+    Access::rangefinder(*node, 0.0f);
+    Access::control_step(*node, t);
+    ASSERT_FALSE(Access::land_rampdown(*node));
+  }
+
   // Rangefinder drops within ground distance (0.14 m <= 0.25 m): now confirms and enters rampdown.
   for (int i = 0; i < 40 && !Access::land_rampdown(*node); ++i) {
     t += 0.05;
@@ -2133,8 +2198,7 @@ TEST_F(ReferenceHorizonsTest, OptionalRangefinderGatesTouchdownSupportsFallbackA
   EXPECT_FALSE(Access::land_rampdown(*node));
   EXPECT_TRUE(Access::requested_land(*node));
 
-  // Unhealthy (NaN) rangefinder blocks when fallback_if_unhealthy==false, then falls back cleanly
-  // when fallback_if_unhealthy==true.
+  // A non-finite range blocks touchdown with fallback disabled.
   for (int i = 0; i < 15; ++i) {
     t += 0.05;
     set_time(*node, t);
@@ -2152,7 +2216,7 @@ TEST_F(ReferenceHorizonsTest, OptionalRangefinderGatesTouchdownSupportsFallbackA
     t += 0.05;
     set_time(*node, t);
     Access::odometry_stamped(*node, t, 1.0, -2.0, 1.52, 0.0);
-    Access::rangefinder(*node, std::numeric_limits<float>::quiet_NaN());
+    Access::rangefinder(*node, 0.0f);
     Access::control_step(*node, t);
   }
   EXPECT_TRUE(Access::land_rampdown(*node));

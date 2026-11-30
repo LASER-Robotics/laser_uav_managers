@@ -140,10 +140,8 @@ private:
   // Original control-manager helpers retained/adapted
   double euclidean_distance(
     const geometry_msgs::msg::Point & p1, const geometry_msgs::msg::Point & p2) const;
-  static double normalize_heading(double heading);
   static double quaternion_to_heading(const geometry_msgs::msg::Quaternion & q);
   static geometry_msgs::msg::Quaternion heading_to_quaternion(double yaw);
-  static double heading_error(double current, double target);
   void check_safe_area();
   bool estimate_mass();
   void set_hold_reference(const geometry_msgs::msg::Pose & pose);
@@ -229,6 +227,7 @@ private:
   ReferenceHorizon latest_reference_;
   bool have_external_reference_{false};
   uint64_t flight_id_{0};
+  uint64_t flight_id_before_takeoff_{0};
   uint64_t accepted_mission_id_{0};
   uint64_t closed_mission_id_{0};
   rclcpp::Clock::SharedPtr timeout_clock_{std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME)};
