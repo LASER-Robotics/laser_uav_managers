@@ -1188,7 +1188,7 @@ void PlanningManagerNode::timer_callback()
     dwelling_since_.reset();
     return;
   }
-  if (mission_.stop && mission_.index + 1 < mission_.goals.size()) {
+  if (mission_.stop) {
     if (!dwelling_since_) {
       dwelling_since_ = now;
       RCLCPP_INFO(
@@ -1196,20 +1196,23 @@ void PlanningManagerNode::timer_callback()
         static_cast<unsigned long>(mission_.id), mission_.index + 1,
         mission_.goals.size(), waypoint_hold_time_);
     }
-    if ((now - *dwelling_since_).seconds() >= waypoint_hold_time_) {
+    if ((now - *dwelling_since_).seconds() < waypoint_hold_time_) {
+      return;
+    }
+    if (mission_.index + 1 < mission_.goals.size()) {
       ++mission_.index;
       start_segment();
+      return;
     }
-  } else {
-    mission_.active = false;
-    mission_state_ = Status::COMPLETED;
-    detail_ = "mission completed";
-    RCLCPP_INFO(
-      get_logger(), "Mission %lu completed | planner=%s | elapsed=%.3f s",
-      static_cast<unsigned long>(mission_.id), planner_.c_str(),
-      (now - mission_.start).seconds());
-    publish_status();
   }
+  mission_.active = false;
+  mission_state_ = Status::COMPLETED;
+  detail_ = "mission completed";
+  RCLCPP_INFO(
+    get_logger(), "Mission %lu completed | planner=%s | elapsed=%.3f s",
+    static_cast<unsigned long>(mission_.id), planner_.c_str(),
+    (now - mission_.start).seconds());
+  publish_status();
 }
 
 void PlanningManagerNode::abort_mission(const std::string & reason, uint8_t state)
