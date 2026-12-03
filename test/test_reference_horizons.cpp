@@ -1855,6 +1855,39 @@ TEST_F(ReferenceHorizonsTest, SimulationPlanningDeadlinePausesButStillExpiresInS
   EXPECT_EQ(Planning::state(*planning), Status::FAILED);
 }
 
+TEST_F(ReferenceHorizonsTest, NewGotoRecoversAfterPlanningDeadlineExceeded)
+{
+  Access::simulation(*node);
+  hover();
+  planner("pmm", true);
+  ASSERT_TRUE(Planning::goal(*planning, 3.0));
+  auto stuck_worker = Planning::delayed_worker(*planning);
+  Planning::planning_timeout(*planning, 0.1);
+  set_time(*planning, 120.2);
+  Planning::tick(*planning);
+  ASSERT_EQ(Planning::state(*planning), Status::FAILED);
+  Planning::planning_timeout(*planning, 5.0);
+  Planning::goto_goal(*planning, 1.5);
+  Planning::wait(*planning);
+  ASSERT_EQ(Planning::state(*planning), Status::TRACKING);
+  EXPECT_NEAR(Planning::refs(*planning).back().pose.position.x, 1.5, 1e-8);
+}
+
+TEST_F(ReferenceHorizonsTest, PmmRapidRetargetingWithOpposingInitialVelocityCompletes)
+{
+  hover();
+  planner("pmm");
+  for (int i = 0; i < 40; ++i) {
+    const double vx = (i % 2 == 0) ? 0.9 : -0.9;
+    const double target_x = (i % 2 == 0) ? -0.5 : 0.5;
+    Planning::ready(*planning, Access::flight(*node), 0.0, vx);
+    Planning::goto_goal(*planning, target_x);
+    Planning::wait(*planning);
+    ASSERT_EQ(Planning::state(*planning), Status::TRACKING);
+    EXPECT_NEAR(Planning::refs(*planning).back().pose.position.x, target_x, 1e-6);
+  }
+}
+
 TEST_F(ReferenceHorizonsTest, SimulationSuperHeartbeatExpiresWhenSimulationTimeAdvances)
 {
   Access::simulation(*node);
