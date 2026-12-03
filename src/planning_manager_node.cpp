@@ -6,6 +6,7 @@
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 
 namespace laser_uav_managers
 {
@@ -877,81 +878,86 @@ void PlanningManagerNode::start_segment()
     const auto minco_acceleration = minco_max_acceleration_;
     const auto minco_step = minco_sampling_step_;
     generation_mission_id_ = mission_.id;
-    generation_ = std::async(
-      std::launch::async,
-      [physical, parameters, start, start_time, goals, index, stop, speed, yaw_limit,
-      backend, minco_speed, minco_acceleration, minco_step]() {
-        const auto began = SteadyClock::now();
-        GeneratedPlan result;
-        result.start = start_time;
-        const auto & goal = stop ? goals[index] : goals.back();
-        if (backend == "minco") {
-          result = generate_minco(
-            start, stop ? std::vector<Goal>{goals[index]} : goals,
-            minco_speed, minco_acceleration, minco_step, yaw_limit);
+    std::promise<GeneratedPlan> promise;
+    generation_ = promise.get_future();
+    std::thread(
+      [promise = std::move(promise), physical, parameters, start, start_time, goals, index, stop,
+      speed, yaw_limit, backend, minco_speed, minco_acceleration, minco_step]() mutable {
+        try {
+          const auto began = SteadyClock::now();
+          GeneratedPlan result;
           result.start = start_time;
-        } else if ((stop || goals.size() == 1) &&
-        distance(start.pose.position, goal.position) < 1e-8 &&
-        (!start.use_linear_velocity ||
-        std::hypot(
-          std::hypot(start.twist.linear.x, start.twist.linear.y),
-          start.twist.linear.z) < 1e-8))
-        {
-          const double yaw = yaw_of(start.pose.orientation);
-          const double delta = std::remainder(goal.heading - yaw, 2.0 * M_PI);
-          const double duration =
-          std::max(parameters.sampling_step, 1.875 * std::abs(delta) / yaw_limit);
-          const int count = static_cast<int>(std::ceil(duration / parameters.sampling_step));
-          for (int i = 0; i <= count; ++i) {
-            const double t = std::min(i * parameters.sampling_step, duration);
-            const double u = t / duration;
-            const double blend = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
-            const double rate = 30.0 * u * u * (1.0 - u) * (1.0 - u) / duration;
-            auto ref = start;
-            ref.pose.orientation = yaw_quaternion(yaw + delta * blend);
-            ref.twist.angular.z = delta * rate;
-            result.times.push_back(t);
-            result.states.push_back(ref);
-          }
-        } else {
-          pmm_planner::PmmPlanner planner(physical, parameters);
-          if (stop || goals.size() == 1) {
-            planner.generateTrajectory(start, goal, static_cast<float>(speed), speed > 0.0);
+          const auto & goal = stop ? goals[index] : goals.back();
+          if (backend == "minco") {
+            result = generate_minco(
+              start, stop ? std::vector<Goal>{goals[index]} : goals,
+              minco_speed, minco_acceleration, minco_step, yaw_limit);
+            result.start = start_time;
+          } else if ((stop || goals.size() == 1) &&
+          distance(start.pose.position, goal.position) < 1e-8 &&
+          (!start.use_linear_velocity ||
+          std::hypot(
+            std::hypot(start.twist.linear.x, start.twist.linear.y),
+            start.twist.linear.z) < 1e-8))
+          {
+            const double yaw = yaw_of(start.pose.orientation);
+            const double delta = std::remainder(goal.heading - yaw, 2.0 * M_PI);
+            const double duration =
+            std::max(parameters.sampling_step, 1.875 * std::abs(delta) / yaw_limit);
+            const int count = static_cast<int>(std::ceil(duration / parameters.sampling_step));
+            for (int i = 0; i <= count; ++i) {
+              const double t = std::min(i * parameters.sampling_step, duration);
+              const double u = t / duration;
+              const double blend = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+              const double rate = 30.0 * u * u * (1.0 - u) * (1.0 - u) / duration;
+              auto ref = start;
+              ref.pose.orientation = yaw_quaternion(yaw + delta * blend);
+              ref.twist.angular.z = delta * rate;
+              result.times.push_back(t);
+              result.states.push_back(ref);
+            }
           } else {
-            planner.generateTrajectory(start, goals, static_cast<float>(speed));
-          }
-          const auto & times = planner.getTrajectoryTimes();
-          const auto & states = planner.getTrajectory();
-          if (times.size() != states.size()) {
-            throw std::runtime_error("PMM returned mismatched time/state arrays");
-          }
-          for (std::size_t i = 0; i < times.size(); ++i) {
-            if (!std::isfinite(times[i]) || times[i] < 0 ||
-            (!result.times.empty() && times[i] < result.times.back() - 1e-9))
-            {
-              throw std::runtime_error("PMM returned invalid sample times");
-            }
-            if (!result.times.empty() && std::abs(times[i] - result.times.back()) <= 1e-9) {
-              result.states.back() = states[i];
+            pmm_planner::PmmPlanner planner(physical, parameters);
+            if (stop || goals.size() == 1) {
+              planner.generateTrajectory(start, goal, static_cast<float>(speed), speed > 0.0);
             } else {
-              result.times.push_back(times[i]);
-              result.states.push_back(states[i]);
+              planner.generateTrajectory(start, goals, static_cast<float>(speed));
+            }
+            const auto & times = planner.getTrajectoryTimes();
+            const auto & states = planner.getTrajectory();
+            if (times.size() != states.size()) {
+              throw std::runtime_error("PMM returned mismatched time/state arrays");
+            }
+            for (std::size_t i = 0; i < times.size(); ++i) {
+              if (!std::isfinite(times[i]) || times[i] < 0 ||
+              (!result.times.empty() && times[i] < result.times.back() - 1e-9))
+              {
+                throw std::runtime_error("PMM returned invalid sample times");
+              }
+              if (!result.times.empty() && std::abs(times[i] - result.times.back()) <= 1e-9) {
+                result.states.back() = states[i];
+              } else {
+                result.times.push_back(times[i]);
+                result.states.push_back(states[i]);
+              }
             }
           }
+          if (result.times.size() < 2 || result.times.size() > 250000) {
+            throw std::runtime_error("planner returned an empty or excessively large trajectory");
+          }
+          if (!std::all_of(result.states.begin(), result.states.end(), finite_state)) {
+            throw std::runtime_error("planner returned a non-finite reference");
+          }
+          if (!result.states.empty()) {
+            result.states.back().twist = geometry_msgs::msg::Twist();
+          }
+          result.elapsed_ms = std::chrono::duration<double, std::milli>(
+            SteadyClock::now() - began).count();
+          promise.set_value(std::move(result));
+        } catch (...) {
+          promise.set_exception(std::current_exception());
         }
-        if (result.times.size() < 2 || result.times.size() > 250000) {
-          throw std::runtime_error("planner returned an empty or excessively large trajectory");
-        }
-        if (!std::all_of(result.states.begin(), result.states.end(), finite_state)) {
-          throw std::runtime_error("planner returned a non-finite reference");
-        }
-        if (!result.states.empty()) {
-          result.states.back().twist = geometry_msgs::msg::Twist();
-        }
-        result.elapsed_ms = std::chrono::duration<double, std::milli>(
-          SteadyClock::now() - began).count();
-        return result;
-      });
+      }).detach();
   }
   publish_status();
 }
@@ -1060,6 +1066,8 @@ void PlanningManagerNode::timer_callback()
   if (mission_.active && mission_state_ == Status::GENERATING &&
     (timeout_clock_->now() - planning_started_).seconds() > planning_timeout_)
   {
+    generation_ = {};
+    generation_mission_id_ = 0;
     abort_mission("planning deadline exceeded", Status::FAILED);
     return;
   }
