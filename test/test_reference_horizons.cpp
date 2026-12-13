@@ -307,9 +307,9 @@ struct PlanningManagerNodeTestAccess
   static auto polynomial(
     const laser_msgs::msg::ReferenceState & start,
     const std::vector<laser_msgs::msg::PoseWithHeading> & goals, double acceleration = 2.0,
-    double step = 0.01)
+    double step = 0.01, double speed = 2.0)
   {
-    return PlanningManagerNode::generate_minco(start, goals, 2.0, acceleration, step, 1.0);
+    return PlanningManagerNode::generate_minco(start, goals, speed, acceleration, step, 1.0);
   }
   static double bound(const geometry_utils::Piece & piece, int derivative)
   {
@@ -1046,6 +1046,44 @@ TEST_F(ReferenceHorizonsTest, MincoMultiplePiecesRecoverTheGlobalMinimumSnapSolu
     const double blend = std::pow(u, 4) * (35.0 + u * (-84.0 + u * (70.0 - 20.0 * u)));
     EXPECT_NEAR(plan.states[i].pose.position.x, 1.0 + 2.0 * blend, 1e-8);
   }
+}
+
+TEST_F(ReferenceHorizonsTest, MincoShortStraightAndDiagonalCruiseWithoutBrakingDips)
+{
+  auto start = window().reference_horizon.front();
+  start.pose.position = geometry_msgs::msg::Point();
+  start.twist = geometry_msgs::msg::Twist();
+  laser_msgs::msg::PoseWithHeading goal;
+  goal.position.x = 5.0;
+  const auto straight = Planning::polynomial(start, {goal}, 2.0, 0.01, 1.0);
+  goal.position.x = goal.position.y = 5.0 / std::sqrt(2.0);
+  const auto diagonal = Planning::polynomial(start, {goal}, 2.0, 0.01, 1.0);
+  const double end = straight.times.back();
+  EXPECT_NEAR(diagonal.times.back(), end, 1e-8);
+  EXPECT_NEAR(straight.position.getVel(0.0).norm(), 0.0, 1e-8);
+  EXPECT_NEAR(straight.position.getVel(end).norm(), 0.0, 1e-8);
+  double max_before_midpoint = 0.0;
+  double min_after_midpoint = 1.0;
+  double cruise_time = 0.0;
+  constexpr int samples = 1000;
+  for (int i = 0; i <= samples; ++i) {
+    const double t = end * i / samples;
+    const double speed = straight.position.getVel(t).norm();
+    EXPECT_NEAR(diagonal.position.getVel(t).norm(), speed, 1e-7);
+    EXPECT_LE(speed, 1.0 + 1e-5);
+    EXPECT_LE(straight.position.getAcc(t).norm(), 2.0 + 1e-5);
+    if (speed >= 0.95) {
+      cruise_time += end / samples;
+    }
+    if (i <= samples / 2) {
+      max_before_midpoint = std::max(max_before_midpoint, speed);
+      EXPECT_GE(speed, max_before_midpoint - 0.01);
+    } else {
+      min_after_midpoint = std::min(min_after_midpoint, speed);
+      EXPECT_LE(speed, min_after_midpoint + 0.01);
+    }
+  }
+  EXPECT_GT(cruise_time, 4.0);
 }
 
 TEST_F(ReferenceHorizonsTest, MincoStopsAtEachWaypointAndCompletesTheMission)
