@@ -128,6 +128,31 @@ double derivative_bound(
   return std::max(left_bound, derivative_bound(right, lower, depth + 1));
 }
 
+// Time beyond cruising at the same distance, for a quintic smoothstep velocity ramp.
+double minco_ramp_delay(double distance, double length, double cruise)
+{
+  if (distance >= length) {
+    return length / cruise;
+  }
+  if (distance <= 0.0) {
+    return 0.0;
+  }
+  const double progress = distance / length;
+  double low = 0.0;
+  double high = 1.0;
+  for (int step = 0; step < 32; ++step) {
+    const double u = 0.5 * (low + high);
+    // Invert the integral of the velocity ramp over its normalized duration.
+    const double reached = u * u * u * u * (5.0 + u * (-6.0 + 2.0 * u));
+    if (reached < progress) {
+      low = u;
+    } else {
+      high = u;
+    }
+  }
+  return length / cruise * (low + high - progress);
+}
+
 }  // namespace
 
 double PlanningManagerNode::minco_derivative_bound(
@@ -317,11 +342,28 @@ PlanningManagerNode::GeneratedPlan PlanningManagerNode::generate_minco(
   Eigen::Matrix3Xd points(3, pieces - 1), yaw_points(3, pieces - 1);
   yaw_points.setZero();
   Eigen::VectorXd times(pieces);
+  std::vector<double> arc_length(pieces + 1, 0.0);
+  double first_leg_length = 0.0;
+  double last_leg_start = 0.0;
+  Eigen::Vector3d last_direction = Eigen::Vector3d::Zero();
   previous = head.col(0);
   previous_yaw = yaw_head(0, 0);
   for (int i = 0; i < pieces; ++i) {
+    const Eigen::Vector3d delta = positions[i] - previous;
+    const double length = delta.norm();
+    arc_length[i + 1] = arc_length[i] + length;
+    if (length > 1e-9) {
+      const Eigen::Vector3d direction = delta / length;
+      if ((direction - last_direction).squaredNorm() > 1e-12) {
+        last_leg_start = arc_length[i];
+        last_direction = direction;
+      }
+      if (last_leg_start == 0.0) {
+        first_leg_length = arc_length[i + 1];
+      }
+    }
     times[i] = std::max(
-      {0.1, (positions[i] - previous).norm() / speed,
+      {0.1, length / speed,
         2.2 * std::abs(headings[i] - previous_yaw) / yaw_rate});
     if (i + 1 < pieces) {
       points.col(i) = positions[i];
@@ -332,6 +374,29 @@ PlanningManagerNode::GeneratedPlan PlanningManagerNode::generate_minco(
   }
   tail.col(0) = previous;
   yaw_tail(0, 0) = previous_yaw;
+  const double length = arc_length.back();
+  // shortcut: seed ramps for rest-to-rest plans; moving starts keep the existing retiming.
+  if (pieces > 2 && length > 0.0 && initial_velocity.squaredNorm() < 1e-12) {
+    // Spread each ramp over several knots so MINCO can resolve the transition to cruise.
+    const double ramp_length = std::min(2.5 * max_length, 0.5 * length);
+    // A quintic ramp over 2*length/cruise has peak acceleration (15/16)*cruise²/length.
+    const double cruise = std::min(speed, std::sqrt(acceleration * ramp_length / (15.0 / 16.0)));
+    for (int i = 0; i < pieces; ++i) {
+      const double from = arc_length[i];
+      const double to = arc_length[i + 1];
+      // Leave a turn close to either endpoint to the existing local retiming.
+      double translation_time = (to - from) / cruise;
+      if (first_leg_length >= ramp_length && from < ramp_length) {
+        translation_time += minco_ramp_delay(to, ramp_length, cruise) -
+          minco_ramp_delay(from, ramp_length, cruise);
+      }
+      if (length - last_leg_start >= ramp_length && length - to < ramp_length) {
+        translation_time += minco_ramp_delay(length - from, ramp_length, cruise) -
+          minco_ramp_delay(length - to, ramp_length, cruise);
+      }
+      times[i] = std::max(times[i], translation_time);
+    }
+  }
   traj_opt::MINCO_S4NU position_solver, yaw_solver;
   position_solver.setConditions(head, tail, pieces);
   yaw_solver.setConditions(yaw_head, yaw_tail, pieces);
