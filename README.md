@@ -157,6 +157,8 @@ The regression scenario covers five 210 m laps after an initial climb from `(0, 
 
 The merged implementation also completed the full five-lap scenario in PX4/Gazebo Classic SITL with both MINCO and PMM, without emergency holds. See [the validation record](docs/minco_long_trajectory_validation.md) for conditions, metrics and limits.
 
+The endpoint timing change (`3e48782`) was tested in headless PX4/Gazebo Classic SITL with the x500 model, `custom_empty` world, the standard controller settings, and a 2 m/s² acceleration limit. The 5 m diagonal at 1 m/s completed in 6.30 s, with the published reference at or above 0.95 m/s for 4.20 s continuously between the initial and final ramps. The five-lap circuit at 2 m/s completed in 588.01 s. Its reference stayed at or above 1.90 m/s for 433.48 s, and most of the time below that threshold was around the 20 corners. Neither mission triggered an emergency hold. The final landing request was accepted, but touchdown confirmation and disarm did not complete within the 40 s wait.
+
 MINCO and PMM accept a per-mission speed override; MINCO rejects speeds above `minco.max_velocity`. SUPER uses its startup velocity limits and requires `speed=0` in waypoint requests. A new valid goal or path replaces the current mission, including during generation or a waypoint hold. Only the latest pending request is retained.
 
 ### Estimation
